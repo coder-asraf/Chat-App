@@ -6,6 +6,8 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.sqlite.db.SupportSQLiteOpenHelper
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
+import com.example.core.config.ServerConfig
+import com.example.core.config.ServerConfigDataStore
 import com.example.core.config.ServerUrlValidator
 import com.example.core.config.UrlValidationResult
 import com.example.core.security.SignalCompatibleCryptoEngine
@@ -197,9 +199,32 @@ class LocalDatabaseAndCryptoTest {
     }
 
     @Test
-    fun `server url validator enforces tls and preserves explicit ws path`() {
-        val blocked = ServerUrlValidator.validateAndNormalize("http://10.0.2.2:8080/api/v1", "ws://10.0.2.2:8080/api/v1/ws", allowInsecure = false)
+    fun `server url validator enforces tls normalizes wss_v1 and api_v1_ws to ws and preserves custom path`() = runTest {
+        val blocked = ServerUrlValidator.validateAndNormalize("http://10.0.2.2:8080/api/v1", "ws://10.0.2.2:8080/ws", allowInsecure = false)
         assertTrue(blocked is UrlValidationResult.Invalid)
+
+        val prodNormalized = ServerUrlValidator.validateAndNormalize(
+            "https://chat.asrafmansuri.com.np/api/v1",
+            "wss://chat.asrafmansuri.com.np/wss/v1",
+            allowInsecure = false
+        ) as UrlValidationResult.Valid
+        assertEquals("https://chat.asrafmansuri.com.np/api/v1/", prodNormalized.normalizedRestBaseUrl)
+        assertEquals("wss://chat.asrafmansuri.com.np/ws", prodNormalized.normalizedWebSocketUrl)
+
+        val legacyApiWs = ServerUrlValidator.validateAndNormalize(
+            "https://chat.asrafmansuri.com.np",
+            "wss://chat.asrafmansuri.com.np/api/v1/ws",
+            allowInsecure = false
+        ) as UrlValidationResult.Valid
+        assertEquals("https://chat.asrafmansuri.com.np/api/v1/", legacyApiWs.normalizedRestBaseUrl)
+        assertEquals("wss://chat.asrafmansuri.com.np/ws", legacyApiWs.normalizedWebSocketUrl)
+
+        val blankWsPath = ServerUrlValidator.validateAndNormalize(
+            "https://chat.asrafmansuri.com.np/api/v1",
+            "wss://chat.asrafmansuri.com.np",
+            allowInsecure = false
+        ) as UrlValidationResult.Valid
+        assertEquals("wss://chat.asrafmansuri.com.np/ws", blankWsPath.normalizedWebSocketUrl)
 
         val allowedDev = ServerUrlValidator.validateAndNormalize("http://10.0.2.2:8080/api/v1", "ws://10.0.2.2:8080/custom/ws", allowInsecure = true)
         assertTrue(allowedDev is UrlValidationResult.Valid)
@@ -207,5 +232,20 @@ class LocalDatabaseAndCryptoTest {
         assertEquals("http://10.0.2.2:8080/api/v1/", valid.normalizedRestBaseUrl)
         assertEquals("ws://10.0.2.2:8080/custom/ws", valid.normalizedWebSocketUrl)
         assertTrue(valid.isInsecure)
+
+        // Verify DataStore sanitizes stale /wss/v1 URLs automatically
+        val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
+        val dataStore = ServerConfigDataStore(context, moshi)
+        val saved = dataStore.saveServer(
+            ServerConfig(
+                id = "prod",
+                name = "AegisRelay",
+                restBaseUrl = "https://chat.asrafmansuri.com.np/api/v1/",
+                webSocketUrl = "wss://chat.asrafmansuri.com.np/wss/v1"
+            ),
+            makeActive = true
+        )
+        assertEquals("wss://chat.asrafmansuri.com.np/ws", saved.webSocketUrl)
+        assertEquals("wss://chat.asrafmansuri.com.np/ws", dataStore.getActiveServerSnapshot()?.webSocketUrl)
     }
 }

@@ -93,12 +93,12 @@ fun ConnectionStatusPill(
 ) {
     val semantics = LocalSemanticColors.current
     val (label, dotColor) = when (state) {
-        ConnectionState.AUTHENTICATED -> "Encrypted Live" to semantics.online
-        ConnectionState.CONNECTING, ConnectionState.CONNECTED, ConnectionState.AUTHENTICATING ->
-            "Authenticating..." to semantics.connecting
-        ConnectionState.RECONNECTING -> "Reconnecting..." to semantics.connecting
-        ConnectionState.FAILED -> "Relay Error" to MaterialTheme.colorScheme.error
-        ConnectionState.DISCONNECTED -> "Offline" to semantics.offline
+        ConnectionState.AUTHENTICATED -> "ONLINE" to semantics.online
+        ConnectionState.AUTHENTICATING -> "AUTHENTICATING" to semantics.connecting
+        ConnectionState.CONNECTING, ConnectionState.CONNECTED -> "CONNECTING" to semantics.connecting
+        ConnectionState.RECONNECTING -> "RECONNECTING" to semantics.connecting
+        ConnectionState.FAILED -> "ERROR" to MaterialTheme.colorScheme.error
+        ConnectionState.DISCONNECTED -> "OFFLINE" to semantics.offline
     }
     val animatedColor by animateColorAsState(targetValue = dotColor, label = "ws_dot")
 

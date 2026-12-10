@@ -12,12 +12,13 @@ import com.example.data.remote.DynamicBaseUrlProvider
 import com.example.data.remote.NetworkResult
 import com.example.data.remote.SafeApiCaller
 import com.example.data.websocket.WebSocketManager
+import com.example.data.websocket.WebSocketProbeResult
+import com.squareup.moshi.Moshi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import okhttp3.OkHttpClient
 import retrofit2.Retrofit
 import retrofit2.converter.moshi.MoshiConverterFactory
-import com.squareup.moshi.Moshi
-import okhttp3.OkHttpClient
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
@@ -88,7 +89,11 @@ class ServerRepository @Inject constructor(
         steps += CheckStepStatus(
             "URL Validation",
             true,
-            if (validUrls.isInsecure) "HTTP/WS allowed (Trusted Dev/LAN)" else "TLS HTTPS/WSS verified"
+            if (validUrls.isInsecure) {
+                "HTTP/WS allowed (Trusted Dev/LAN) -> ${validUrls.normalizedWebSocketUrl}"
+            } else {
+                "TLS HTTPS/WSS verified -> ${validUrls.normalizedWebSocketUrl}"
+            }
         )
 
         // Build ephemeral Retrofit against candidate base URL so active session isn't disturbed until saved
@@ -116,25 +121,40 @@ class ServerRepository @Inject constructor(
             )
         }
         val health = (healthRes as NetworkResult.Success).data
-        steps += CheckStepStatus("Health Check (/health)", true, "Status: ${health.status}")
+        val healthSummary = buildList {
+            add("Status: ${health.status}")
+            health.database?.let { add("DB: ${if (it.connected) "connected" else "offline"}") }
+            health.websocket?.let { add("WS: ${it.status}") }
+        }.joinToString(" • ")
+        steps += CheckStepStatus("Health Check (/health)", true, healthSummary)
 
-        // 3. Server Info
-        var serverVersion = health.version ?: "unknown"
+        // 3. Server Info (matches Go backend ServerInfo JSON)
+        var apiVersion = health.version ?: "v1"
         var resolvedName = cleanName
-        var resolvedDesc = description.trim()
         var regFlagFromInfo: Boolean? = null
+        var maintenanceMode = false
+        var setupRequired = false
+        var infoOk = false
         when (val infoRes = safeApiCaller.call { probeApi.getServerInfo() }) {
             is NetworkResult.Success -> {
-                serverVersion = infoRes.data.version
-                if (name.isBlank()) resolvedName = infoRes.data.name
-                if (resolvedDesc.isBlank() && !infoRes.data.description.isNullOrBlank()) {
-                    resolvedDesc = infoRes.data.description
+                val info = infoRes.data
+                infoOk = true
+                apiVersion = info.apiVersion
+                if (name.isBlank() && info.serverName.isNotBlank()) {
+                    resolvedName = info.serverName
                 }
-                regFlagFromInfo = infoRes.data.registrationEnabled
+                regFlagFromInfo = info.registrationEnabled
+                maintenanceMode = info.maintenanceMode
+                setupRequired = info.setupRequired
+                val flags = buildList {
+                    add("${info.serverName} (API ${info.apiVersion})")
+                    if (info.maintenanceMode) add("Maintenance Mode")
+                    if (info.setupRequired) add("Setup Required")
+                }.joinToString(" • ")
                 steps += CheckStepStatus(
                     "Server Info (/server/info)",
-                    true,
-                    "${infoRes.data.name} v${infoRes.data.version}"
+                    !info.maintenanceMode,
+                    flags
                 )
             }
             is NetworkResult.Failure -> {
@@ -142,50 +162,89 @@ class ServerRepository @Inject constructor(
             }
         }
 
-        // 4. Supported Features
+        // 4. Supported Features (matches Go backend ServerFeatures JSON)
         var features = ServerFeatures(registration = regFlagFromInfo ?: true)
+        var featuresOk = false
         when (val featRes = safeApiCaller.call { probeApi.getServerFeatures() }) {
             is NetworkResult.Success -> {
                 val f = featRes.data
+                featuresOk = true
                 features = ServerFeatures(
-                    registration = f.registration,
-                    messaging = f.messaging,
-                    voiceCalls = f.voiceCalls,
-                    videoCalls = f.videoCalls,
-                    fileTransfer = f.fileTransfer,
-                    webrtcDataChannel = f.webrtcDataChannel,
-                    relayFallback = f.relayFallback,
-                    pushNotifications = f.pushNotifications,
-                    e2ee = f.e2ee
+                    registration = f.registrationEnabled,
+                    messaging = f.websocketGateway,
+                    voiceCalls = f.websocketGateway,
+                    videoCalls = f.websocketGateway,
+                    fileTransfer = f.webrtcFileTransfer,
+                    webrtcDataChannel = f.webrtcFileTransfer,
+                    relayFallback = false,
+                    pushNotifications = false,
+                    e2ee = true,
+                    maxTransferSizeBytes = f.maxTransferSize,
+                    websocketGateway = f.websocketGateway
                 )
-                val enabledSummary = buildList {
-                    if (f.messaging) add("Chat")
-                    if (f.voiceCalls) add("Voice")
-                    if (f.videoCalls) add("Video")
-                    if (f.fileTransfer) add("Files")
-                    if (f.e2ee) add("E2EE")
-                }.joinToString(", ")
-                steps += CheckStepStatus("Server Features (/server/features)", true, enabledSummary.ifEmpty { "Basic" })
+                val maxMb = f.maxTransferSize / (1024L * 1024L)
+                val summary = "WS Gateway=${f.websocketGateway}, WebRTC Files=${f.webrtcFileTransfer}, Reg=${f.registrationEnabled}, Max=${maxMb}MB"
+                steps += CheckStepStatus("Server Features (/server/features)", true, summary)
             }
             is NetworkResult.Failure -> {
                 steps += CheckStepStatus("Server Features (/server/features)", false, featRes.error.userMessage)
             }
         }
 
-        // 5. Verify WebSocket availability
+        // 5. Verify WebSocket endpoint honestly:
+        //    - 101 Switching Protocols => real handshake succeeded
+        //    - 200 OK => MUST FAIL (HTML/HTTP response is never a WebSocket handshake)
+        //    - 401/403 => ticket auth required pre-login (allowed only if gateway enabled & path != /api/v1/...)
         val wsProbe = webSocketManager.testWebSocketAvailability(validUrls.normalizedWebSocketUrl)
-        val wsOk = wsProbe.isSuccess
-        steps += CheckStepStatus(
-            "WebSocket Availability",
-            wsOk,
-            if (wsOk) "Handshake OK (${wsProbe.getOrNull()}ms)" else (wsProbe.exceptionOrNull()?.message ?: "Failed")
-        )
+        val wsOk: Boolean
+        val wsHandshakeConfirmed: Boolean
+        val wsErrorMsg: String?
+        when (wsProbe) {
+            is WebSocketProbeResult.HandshakeSucceeded -> {
+                wsOk = true
+                wsHandshakeConfirmed = true
+                wsErrorMsg = null
+                steps += CheckStepStatus(
+                    "WebSocket Endpoint",
+                    true,
+                    "101 Switching Protocols handshake OK (${wsProbe.latencyMs}ms)"
+                )
+            }
+            is WebSocketProbeResult.AuthRequired -> {
+                val gatewayReady = features.websocketGateway &&
+                    (health.websocket?.status?.equals("ready", ignoreCase = true) != false)
+                wsOk = gatewayReady
+                wsHandshakeConfirmed = false
+                wsErrorMsg = if (gatewayReady) null else "WebSocket gateway is not ready on server."
+                steps += CheckStepStatus(
+                    "WebSocket Endpoint",
+                    gatewayReady,
+                    if (gatewayReady) {
+                        "HTTP ${wsProbe.httpCode} (ticket required) — gateway ready; 101 handshake completes after login"
+                    } else {
+                        wsProbe.detail
+                    }
+                )
+            }
+            is WebSocketProbeResult.Failed -> {
+                wsOk = false
+                wsHandshakeConfirmed = false
+                wsErrorMsg = wsProbe.reason
+                steps += CheckStepStatus(
+                    "WebSocket Endpoint",
+                    false,
+                    wsProbe.reason
+                )
+            }
+        }
 
-        // 6. Retrieve RTC Config when supported
+        // 6. Retrieve RTC Config
         var iceServers = emptyList<IceServerConfig>()
+        var rtcNote: String? = null
         if (features.voiceCalls || features.videoCalls || features.webrtcDataChannel) {
             when (val rtcRes = safeApiCaller.call { probeApi.getRtcConfig() }) {
                 is NetworkResult.Success -> {
+                    rtcNote = rtcRes.data.note
                     iceServers = rtcRes.data.iceServers.map {
                         IceServerConfig(it.urls, it.username, it.credential)
                     }
@@ -207,25 +266,38 @@ class ServerRepository @Inject constructor(
             steps += CheckStepStatus("RTC Config", true, "Skipped (RTC disabled by server)")
         }
 
+        val overallOk = infoOk && featuresOk && wsOk && !maintenanceMode
+        val combinedError = when {
+            maintenanceMode -> "Server is currently in maintenance mode."
+            wsErrorMsg != null -> wsErrorMsg
+            !infoOk -> "Could not decode /server/info response."
+            !featuresOk -> "Could not decode /server/features response."
+            else -> null
+        }
+
         val candidate = ServerConfig(
             id = existingId ?: UUID.randomUUID().toString(),
             name = resolvedName,
             restBaseUrl = validUrls.normalizedRestBaseUrl,
             webSocketUrl = validUrls.normalizedWebSocketUrl,
-            description = resolvedDesc,
+            description = description.trim(),
             allowInsecure = allowInsecure,
-            serverVersion = serverVersion,
+            serverVersion = apiVersion,
+            apiVersion = apiVersion,
+            maintenanceMode = maintenanceMode,
+            setupRequired = setupRequired,
+            rtcNote = rtcNote,
             lastTestedAtMs = System.currentTimeMillis(),
-            isHealthy = wsOk,
+            isHealthy = wsHandshakeConfirmed || wsOk,
             features = features,
             iceServers = iceServers
         )
 
         return ServerConnectionTestReport(
-            overallSuccess = wsOk,
+            overallSuccess = overallOk,
             candidateConfig = candidate,
             warningMessage = validUrls.warningMessage,
-            errorMessage = if (!wsOk) "WebSocket endpoint did not respond." else null,
+            errorMessage = combinedError,
             steps = steps
         )
     }

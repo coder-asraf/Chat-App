@@ -15,7 +15,11 @@ sealed class SocketRawEvent {
     data class TextMessage(val json: String) : SocketRawEvent()
     data class Closing(val code: Int, val reason: String) : SocketRawEvent()
     data class Closed(val code: Int, val reason: String) : SocketRawEvent()
-    data class Failed(val errorMessage: String) : SocketRawEvent()
+    data class Failed(
+        val errorMessage: String,
+        val httpCode: Int? = null,
+        val contentType: String? = null
+    ) : SocketRawEvent()
 }
 
 @Singleton
@@ -63,8 +67,17 @@ class WebSocketClient @Inject constructor(
                     }
 
                     override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                        val sanitized = t.message?.take(120) ?: "WebSocket connection failed"
-                        listener(SocketRawEvent.Failed(sanitized))
+                        val code = response?.code
+                        val contentType = response?.header("Content-Type")
+                        val message = when (code) {
+                            200 -> "Unexpected HTTP 200 (${contentType ?: "HTML"}) instead of WebSocket 101 handshake"
+                            401 -> "WebSocket handshake unauthorized (HTTP 401)"
+                            403 -> "WebSocket handshake forbidden (HTTP 403)"
+                            404 -> "WebSocket endpoint not found (HTTP 404)"
+                            in 500..599 -> "WebSocket gateway server error (HTTP $code)"
+                            else -> t.message?.take(120) ?: "WebSocket connection failed"
+                        }
+                        listener(SocketRawEvent.Failed(message, code, contentType))
                     }
                 }
             )

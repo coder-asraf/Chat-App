@@ -52,37 +52,48 @@ sealed class NetworkResult<out T> {
 // --- Server Discovery & Config ---
 
 @JsonClass(generateAdapter = true)
+data class HealthDatabaseDto(
+    val connected: Boolean = false,
+    val migrations: Int = 0
+)
+
+@JsonClass(generateAdapter = true)
+data class HealthWebSocketDto(
+    @Json(name = "active_connections") val activeConnections: Int = 0,
+    val status: String = "unknown"
+)
+
+@JsonClass(generateAdapter = true)
 data class HealthResponse(
     val status: String,
+    val timestamp: String? = null,
+    val database: HealthDatabaseDto? = null,
+    val websocket: HealthWebSocketDto? = null,
     val version: String? = null,
     @Json(name = "uptime_seconds") val uptimeSeconds: Long? = null
 )
 
 @JsonClass(generateAdapter = true)
 data class ServerInfoResponse(
-    val name: String,
-    val version: String,
-    val description: String? = null,
-    @Json(name = "registration_enabled") val registrationEnabled: Boolean? = null,
-    @Json(name = "max_file_size_bytes") val maxFileSizeBytes: Long? = null
+    @Json(name = "server_name") val serverName: String,
+    @Json(name = "registration_enabled") val registrationEnabled: Boolean,
+    @Json(name = "maintenance_mode") val maintenanceMode: Boolean,
+    @Json(name = "setup_required") val setupRequired: Boolean,
+    @Json(name = "api_version") val apiVersion: String
 )
 
 @JsonClass(generateAdapter = true)
 data class ServerFeaturesResponse(
-    val registration: Boolean = true,
-    val messaging: Boolean = true,
-    @Json(name = "voice_calls") val voiceCalls: Boolean = true,
-    @Json(name = "video_calls") val videoCalls: Boolean = true,
-    @Json(name = "file_transfer") val fileTransfer: Boolean = true,
-    @Json(name = "webrtc_data_channel") val webrtcDataChannel: Boolean = true,
-    @Json(name = "relay_fallback") val relayFallback: Boolean = false,
-    @Json(name = "push_notifications") val pushNotifications: Boolean = false,
-    val e2ee: Boolean = true
+    @Json(name = "max_transfer_size") val maxTransferSize: Long,
+    @Json(name = "registration_enabled") val registrationEnabled: Boolean,
+    @Json(name = "webrtc_file_transfer") val webrtcFileTransfer: Boolean,
+    @Json(name = "websocket_gateway") val websocketGateway: Boolean
 )
 
 @JsonClass(generateAdapter = true)
 data class RtcConfigResponse(
-    @Json(name = "ice_servers") val iceServers: List<IceServerDto> = emptyList()
+    @Json(name = "ice_servers") val iceServers: List<IceServerDto> = emptyList(),
+    val note: String? = null
 )
 
 @JsonClass(generateAdapter = true)

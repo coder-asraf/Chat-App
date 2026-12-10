@@ -271,8 +271,19 @@ class SafeApiCaller @Inject constructor(
         val parsed = rawErrorBody?.let {
             runCatching { moshi.adapter(ApiErrorEnvelope::class.java).fromJson(it) }.getOrNull()
         }?.error
+        val flatMessage = if (parsed == null && rawErrorBody != null) {
+            runCatching {
+                @Suppress("UNCHECKED_CAST")
+                val map = moshi.adapter(Map::class.java).fromJson(rawErrorBody) as? Map<String, Any?>
+                map?.get("error") as? String ?: map?.get("message") as? String
+            }.getOrNull()
+        } else {
+            null
+        }
         val code = parsed?.code ?: "HTTP_$statusCode"
-        val message = parsed?.message?.takeIf { it.isNotBlank() } ?: defaultMessageForStatus(statusCode)
+        val message = parsed?.message?.takeIf { it.isNotBlank() }
+            ?: flatMessage?.takeIf { it.isNotBlank() }
+            ?: defaultMessageForStatus(statusCode)
 
         val terminalAuth = code in setOf(
             "DEVICE_REVOKED",

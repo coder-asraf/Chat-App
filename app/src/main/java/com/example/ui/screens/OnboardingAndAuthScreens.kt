@@ -62,6 +62,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.BuildConfig
 import com.example.core.config.ServerConfig
 import com.example.core.config.UrlValidationResult
 import com.example.ui.components.CipherLinkEmblem
@@ -154,8 +155,16 @@ fun ServerConfigScreen(
     }
 
     var name by remember(editing) { mutableStateOf(editing?.name ?: "") }
-    var restUrl by remember(editing) { mutableStateOf(editing?.restBaseUrl ?: "") }
-    var wsUrl by remember(editing) { mutableStateOf(editing?.webSocketUrl ?: "") }
+    var restUrl by remember(editing, savedServers.isEmpty()) {
+        mutableStateOf(
+            editing?.restBaseUrl ?: if (savedServers.isEmpty()) BuildConfig.DEFAULT_REST_BASE_URL else ""
+        )
+    }
+    var wsUrl by remember(editing, savedServers.isEmpty()) {
+        mutableStateOf(
+            editing?.webSocketUrl ?: if (savedServers.isEmpty()) BuildConfig.DEFAULT_WS_URL else ""
+        )
+    }
     var description by remember(editing) { mutableStateOf(editing?.description ?: "") }
     var allowInsecure by remember(editing) { mutableStateOf(editing?.allowInsecure ?: false) }
 
@@ -217,7 +226,7 @@ fun ServerConfigScreen(
                     value = restUrl,
                     onValueChange = { restUrl = it },
                     label = { Text("REST API Base URL") },
-                    placeholder = { Text("https://chat.example.com/api/v1") },
+                    placeholder = { Text(BuildConfig.DEFAULT_REST_BASE_URL) },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                     modifier = Modifier
@@ -229,7 +238,7 @@ fun ServerConfigScreen(
                     value = wsUrl,
                     onValueChange = { wsUrl = it },
                     label = { Text("WebSocket URL") },
-                    placeholder = { Text("wss://chat.example.com/api/v1/ws") },
+                    placeholder = { Text(BuildConfig.DEFAULT_WS_URL) },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                     modifier = Modifier
@@ -631,6 +640,34 @@ fun LoginScreen(
                             ) {
                                 Text("Change")
                             }
+                        }
+                    }
+                    if (srv.maintenanceMode) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "Server is currently in maintenance mode.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.padding(12.dp)
+                            )
+                        }
+                    }
+                    if (srv.setupRequired) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "Initial server setup is required on this node.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(12.dp)
+                            )
                         }
                     }
                 }

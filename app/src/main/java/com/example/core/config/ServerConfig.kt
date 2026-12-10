@@ -11,7 +11,9 @@ data class ServerFeatures(
     val webrtcDataChannel: Boolean = true,
     val relayFallback: Boolean = false,
     val pushNotifications: Boolean = false,
-    val e2ee: Boolean = true
+    val e2ee: Boolean = true,
+    val maxTransferSizeBytes: Long = 104_857_600L,
+    val websocketGateway: Boolean = true
 )
 
 data class IceServerConfig(
@@ -28,6 +30,10 @@ data class ServerConfig(
     val description: String = "",
     val allowInsecure: Boolean = false,
     val serverVersion: String? = null,
+    val apiVersion: String? = null,
+    val maintenanceMode: Boolean = false,
+    val setupRequired: Boolean = false,
+    val rtcNote: String? = null,
     val lastTestedAtMs: Long? = null,
     val isHealthy: Boolean = false,
     val features: ServerFeatures = ServerFeatures(),
@@ -108,7 +114,7 @@ object ServerUrlValidator {
     }
 
     /**
-     * Ensures the Retrofit base URL ends with "/api/v1/" as required by the Go backend contract.
+     * Ensures the Retrofit base URL ends with "/api/v1/" as required by the Go backend REST contract.
      */
     fun normalizeRestBaseUrl(uri: URI): String {
         val rawPath = (uri.rawPath ?: "").trimEnd('/')
@@ -129,10 +135,19 @@ object ServerUrlValidator {
     }
 
     /**
-     * Preserves an explicit WebSocket endpoint verbatim without appending "/ws" if already specified.
+     * Ensures the Go WebSocket endpoint uses "/ws" (never "/wss/v1" or "/api/v1/ws")
+     * while preserving explicit custom paths such as "/custom/ws".
      */
     fun normalizeWebSocketUrl(uri: URI): String {
-        val path = uri.rawPath?.takeIf { it.isNotBlank() } ?: "/api/v1/ws"
+        val rawPath = uri.rawPath?.trimEnd('/') ?: ""
+        val path = when {
+            rawPath.isBlank() || rawPath == "/" -> "/ws"
+            rawPath == "/wss/v1" || rawPath.endsWith("/wss/v1") ->
+                rawPath.removeSuffix("/wss/v1").ifEmpty { "" } + "/ws"
+            rawPath == "/api/v1/ws" || rawPath.endsWith("/api/v1/ws") ->
+                rawPath.removeSuffix("/api/v1/ws").ifEmpty { "" } + "/ws"
+            else -> uri.rawPath!!
+        }
         return URI(
             uri.scheme.lowercase(),
             uri.userInfo,
@@ -142,6 +157,11 @@ object ServerUrlValidator {
             uri.rawQuery,
             null
         ).toString()
+    }
+
+    fun sanitizeWebSocketUrlString(rawWsUrl: String): String {
+        val uri = parseUri(rawWsUrl.trim()) ?: return rawWsUrl.trim()
+        return normalizeWebSocketUrl(uri)
     }
 
     fun isLocalOrLanHost(host: String): Boolean {

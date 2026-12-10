@@ -21,6 +21,9 @@ android {
     versionCode = 1
     versionName = "1.0.0"
 
+    buildConfigField("String", "DEFAULT_REST_BASE_URL", "\"https://chat.asrafmansuri.com.np/api/v1\"")
+    buildConfigField("String", "DEFAULT_WS_URL", "\"wss://chat.asrafmansuri.com.np/ws\"")
+
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
 

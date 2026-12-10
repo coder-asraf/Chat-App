@@ -36,16 +36,22 @@ data class WsAuthPayload(
 
 @JsonClass(generateAdapter = true)
 data class WsAuthSuccessPayload(
-    @Json(name = "user_id") val userId: String,
-    @Json(name = "device_id") val deviceId: String,
-    @Json(name = "connection_id") val connectionId: String
+    @Json(name = "user_id") val userId: String = "",
+    @Json(name = "device_id") val deviceId: String = "",
+    @Json(name = "connection_id") val connectionId: String = ""
 )
 
 @JsonClass(generateAdapter = true)
 data class WsErrorPayload(
     val code: String = "WS_ERROR",
-    val message: String = "WebSocket error"
-)
+    val message: String? = null,
+    val error: String? = null
+) {
+    val resolvedMessage: String
+        get() = message?.takeIf { it.isNotBlank() }
+            ?: error?.takeIf { it.isNotBlank() }
+            ?: "WebSocket error"
+}
 
 @JsonClass(generateAdapter = true)
 data class WsPresenceSubscribePayload(

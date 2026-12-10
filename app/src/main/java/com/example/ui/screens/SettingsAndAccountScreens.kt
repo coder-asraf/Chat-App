@@ -634,7 +634,7 @@ fun AboutScreen(
                         style = MaterialTheme.typography.bodySmall
                     )
                     Text(
-                        "• Real-Time Signaling: Ticket-Authenticated WebSocket Relay (/api/v1/auth/ws-ticket)",
+                        "• Real-Time Signaling: Ticket-Authenticated WebSocket Relay (/api/v1/auth/ws-ticket -> /ws?ticket=...)",
                         style = MaterialTheme.typography.bodySmall
                     )
                     Text(
@@ -652,9 +652,10 @@ fun AboutScreen(
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text("Connected Server Matrix", style = MaterialTheme.typography.titleMedium)
                         Text("Name: ${srv.name}", style = MaterialTheme.typography.bodySmall)
-                        Text("Version: ${srv.serverVersion ?: "Unknown"}", style = MaterialTheme.typography.bodySmall)
+                        Text("API Version: ${srv.apiVersion ?: srv.serverVersion ?: "Unknown"}", style = MaterialTheme.typography.bodySmall)
+                        Text("Max Transfer Size: ${Formatters.formatBytes(srv.features.maxTransferSizeBytes)}", style = MaterialTheme.typography.bodySmall)
                         Text(
-                            text = "Features: Chat=${srv.features.messaging}, Voice=${srv.features.voiceCalls}, Video=${srv.features.videoCalls}, Files=${srv.features.fileTransfer}, E2EE=${srv.features.e2ee}",
+                            text = "Features: WSGateway=${srv.features.websocketGateway}, WebRTCFiles=${srv.features.fileTransfer}, Registration=${srv.features.registration}",
                             style = MaterialTheme.typography.labelSmall.copy(fontFamily = CipherMonoFamily),
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

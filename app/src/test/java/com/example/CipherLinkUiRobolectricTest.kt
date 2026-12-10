@@ -1,8 +1,10 @@
 package com.example
 
 import android.content.Context
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -13,6 +15,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
@@ -41,6 +44,7 @@ import com.example.data.repository.AuthAndDeviceRepository
 import com.example.data.repository.ContactRepository
 import com.example.data.repository.MessagingRepository
 import com.example.data.repository.ServerRepository
+import com.example.data.websocket.ConnectionState
 import com.example.data.websocket.OutgoingEventQueue
 import com.example.data.websocket.WebSocketAuthenticator
 import com.example.data.websocket.WebSocketClient
@@ -49,6 +53,7 @@ import com.example.data.websocket.WebSocketEventSerializer
 import com.example.data.websocket.WebSocketManager
 import com.example.service.NotificationHelper
 import com.example.transfer.FileTransferCoordinator
+import com.example.ui.components.ConnectionStatusPill
 import com.example.ui.screens.ChatsScreen
 import com.example.ui.screens.ConversationScreen
 import com.example.ui.screens.IncomingCallScreen
@@ -65,6 +70,7 @@ import com.example.webrtc.CallCoordinator
 import com.example.webrtc.WebRtcEngine
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import org.junit.After
@@ -108,6 +114,10 @@ class CipherLinkUiRobolectricTest {
         serverDataStore = ServerConfigDataStore(context, moshi)
         val cipher = UiTestCipher()
         tokenStore = SecureTokenStore(context, cipher, moshi)
+        runBlocking {
+            tokenStore.clear()
+            serverDataStore.savedServers.first().forEach { serverDataStore.deleteServer(it.id) }
+        }
         val crypto: E2eeCryptoEngine = SignalCompatibleCryptoEngine(context, cipher, moshi)
         val baseUrlProvider = DynamicBaseUrlProvider()
         val okHttp = OkHttpClient.Builder().build()
@@ -192,8 +202,9 @@ class CipherLinkUiRobolectricTest {
     }
 
     @Test
-    fun `server configuration screen validates and enables test button`() {
+    fun `server configuration screen prefills production defaults and enables test button`() {
         var testedRestUrl = ""
+        var testedWsUrl = ""
         composeRule.setContent {
             CipherLinkTheme {
                 ServerConfigScreen(
@@ -201,20 +212,32 @@ class CipherLinkUiRobolectricTest {
                     editingServerId = null,
                     canNavigateBack = false,
                     onBack = {},
-                    onRunConnectionTest = { _, _, rest, _, _, _ -> testedRestUrl = rest },
+                    onRunConnectionTest = { _, _, rest, ws, _, _ ->
+                        testedRestUrl = rest
+                        testedWsUrl = ws
+                    },
                     onActivatedExistingServer = {}
                 )
             }
         }
-        composeRule.onNodeWithTag("server_name_input").performTextInput("Home Node")
-        composeRule.onNodeWithTag("server_rest_url_input").performTextInput("https://chat.example.com/api/v1")
-        composeRule.onNodeWithTag("server_ws_url_input").performTextInput("wss://chat.example.com/api/v1/ws")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("server_rest_url_input")
+            .performScrollTo()
+            .assertTextContains(BuildConfig.DEFAULT_REST_BASE_URL)
+        composeRule.onNodeWithTag("server_ws_url_input")
+            .performScrollTo()
+            .assertTextContains(BuildConfig.DEFAULT_WS_URL)
+
+        composeRule.onNodeWithTag("server_name_input").performScrollTo().performTextReplacement("Home Node")
+        composeRule.onNodeWithTag("server_rest_url_input").performScrollTo().performTextReplacement("https://chat.example.com/api/v1")
+        composeRule.onNodeWithTag("server_ws_url_input").performScrollTo().performTextReplacement("wss://chat.example.com/ws")
         composeRule.onNodeWithTag("test_and_save_server_button")
             .performScrollTo()
             .assertIsEnabled()
             .performClick()
         composeRule.waitForIdle()
         assertEqualsUrl("https://chat.example.com/api/v1", testedRestUrl)
+        assertEqualsUrl("wss://chat.example.com/ws", testedWsUrl)
     }
 
     @Test
@@ -225,7 +248,7 @@ class CipherLinkUiRobolectricTest {
                     id = "srv1",
                     name = "Prod Server",
                     restBaseUrl = "https://chat.example.com/api/v1/",
-                    webSocketUrl = "wss://chat.example.com/api/v1/ws",
+                    webSocketUrl = "wss://chat.example.com/ws",
                     features = ServerFeatures(registration = true)
                 ),
                 makeActive = true
@@ -277,6 +300,37 @@ class CipherLinkUiRobolectricTest {
         }
         composeRule.onNodeWithText("Bob Builder").assertIsDisplayed()
         composeRule.onNodeWithTag("connection_status_pill").assertIsDisplayed()
+        composeRule.onNodeWithText("OFFLINE").assertIsDisplayed()
+        assertTrue(composeRule.onAllNodesWithText("ONLINE").fetchSemanticsNodes().isEmpty())
+    }
+
+    @Test
+    fun `connection status pill shows ONLINE strictly after auth success`() {
+        val state = mutableStateOf(ConnectionState.DISCONNECTED)
+        composeRule.setContent {
+            CipherLinkTheme {
+                ConnectionStatusPill(state = state.value, onClick = {})
+            }
+        }
+
+        val nonOnlineStates = listOf(
+            ConnectionState.DISCONNECTED to "OFFLINE",
+            ConnectionState.CONNECTING to "CONNECTING",
+            ConnectionState.CONNECTED to "CONNECTING",
+            ConnectionState.AUTHENTICATING to "AUTHENTICATING",
+            ConnectionState.RECONNECTING to "RECONNECTING",
+            ConnectionState.FAILED to "ERROR"
+        )
+        for ((connState, expectedLabel) in nonOnlineStates) {
+            state.value = connState
+            composeRule.waitForIdle()
+            composeRule.onNodeWithText(expectedLabel).assertIsDisplayed()
+            assertTrue(composeRule.onAllNodesWithText("ONLINE").fetchSemanticsNodes().isEmpty())
+        }
+
+        state.value = ConnectionState.AUTHENTICATED
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("ONLINE").assertIsDisplayed()
     }
 
     @Test

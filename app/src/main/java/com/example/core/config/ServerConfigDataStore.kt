@@ -36,6 +36,10 @@ data class PersistedServerConfig(
     val description: String = "",
     val allowInsecure: Boolean = false,
     val serverVersion: String? = null,
+    val apiVersion: String? = null,
+    val maintenanceMode: Boolean = false,
+    val setupRequired: Boolean = false,
+    val rtcNote: String? = null,
     val lastTestedAtMs: Long? = null,
     val isHealthy: Boolean = false,
     val registrationEnabled: Boolean = true,
@@ -47,6 +51,8 @@ data class PersistedServerConfig(
     val relayFallbackEnabled: Boolean = false,
     val pushNotificationsEnabled: Boolean = false,
     val e2eeEnabled: Boolean = true,
+    val maxTransferSizeBytes: Long = 104_857_600L,
+    val websocketGatewayEnabled: Boolean = true,
     val iceServersJson: String = "[]"
 )
 
@@ -89,10 +95,12 @@ class ServerConfigDataStore @Inject constructor(
     suspend fun getActiveServerSnapshot(): ServerConfig? = activeServer.first()
 
     suspend fun saveServer(config: ServerConfig, makeActive: Boolean = true): ServerConfig {
-        val finalConfig = if (config.id.isBlank()) {
-            config.copy(id = UUID.randomUUID().toString())
+        val sanitizedWs = ServerUrlValidator.sanitizeWebSocketUrlString(config.webSocketUrl)
+        val normalizedConfig = config.copy(webSocketUrl = sanitizedWs)
+        val finalConfig = if (normalizedConfig.id.isBlank()) {
+            normalizedConfig.copy(id = UUID.randomUUID().toString())
         } else {
-            config
+            normalizedConfig
         }
         context.serverPrefsDataStore.edit { prefs ->
             val current = decodeServers(prefs[serversJsonKey]).toMutableList()
@@ -171,10 +179,14 @@ class ServerConfigDataStore @Inject constructor(
             id = id,
             name = name,
             restBaseUrl = restBaseUrl,
-            webSocketUrl = webSocketUrl,
+            webSocketUrl = ServerUrlValidator.sanitizeWebSocketUrlString(webSocketUrl),
             description = description,
             allowInsecure = allowInsecure,
             serverVersion = serverVersion,
+            apiVersion = apiVersion,
+            maintenanceMode = maintenanceMode,
+            setupRequired = setupRequired,
+            rtcNote = rtcNote,
             lastTestedAtMs = lastTestedAtMs,
             isHealthy = isHealthy,
             features = ServerFeatures(
@@ -186,7 +198,9 @@ class ServerConfigDataStore @Inject constructor(
                 webrtcDataChannel = webrtcDataChannelEnabled,
                 relayFallback = relayFallbackEnabled,
                 pushNotifications = pushNotificationsEnabled,
-                e2ee = e2eeEnabled
+                e2ee = e2eeEnabled,
+                maxTransferSizeBytes = maxTransferSizeBytes,
+                websocketGateway = websocketGatewayEnabled
             ),
             iceServers = iceList
         )
@@ -201,10 +215,14 @@ class ServerConfigDataStore @Inject constructor(
             id = id,
             name = name,
             restBaseUrl = restBaseUrl,
-            webSocketUrl = webSocketUrl,
+            webSocketUrl = ServerUrlValidator.sanitizeWebSocketUrlString(webSocketUrl),
             description = description,
             allowInsecure = allowInsecure,
             serverVersion = serverVersion,
+            apiVersion = apiVersion,
+            maintenanceMode = maintenanceMode,
+            setupRequired = setupRequired,
+            rtcNote = rtcNote,
             lastTestedAtMs = lastTestedAtMs,
             isHealthy = isHealthy,
             registrationEnabled = features.registration,
@@ -216,6 +234,8 @@ class ServerConfigDataStore @Inject constructor(
             relayFallbackEnabled = features.relayFallback,
             pushNotificationsEnabled = features.pushNotifications,
             e2eeEnabled = features.e2ee,
+            maxTransferSizeBytes = features.maxTransferSizeBytes,
+            websocketGatewayEnabled = features.websocketGateway,
             iceServersJson = iceJson
         )
     }

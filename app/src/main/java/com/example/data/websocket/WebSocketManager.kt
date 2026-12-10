@@ -40,6 +40,12 @@ import kotlin.coroutines.resume
 import kotlin.math.min
 import kotlin.random.Random
 
+sealed class WebSocketProbeResult {
+    data class HandshakeSucceeded(val latencyMs: Long) : WebSocketProbeResult()
+    data class AuthRequired(val httpCode: Int, val latencyMs: Long, val detail: String) : WebSocketProbeResult()
+    data class Failed(val reason: String, val httpCode: Int? = null) : WebSocketProbeResult()
+}
+
 @Singleton
 class WebSocketManager @Inject constructor(
     @ApplicationContext private val context: Context,
@@ -67,6 +73,7 @@ class WebSocketManager @Inject constructor(
     private var connectJob: Job? = null
     private var heartbeatJob: Job? = null
     private var reconnectJob: Job? = null
+    private var authTimeoutJob: Job? = null
 
     private val isManuallyStopped = AtomicBoolean(false)
     private val reconnectAttempt = AtomicInteger(0)
@@ -156,6 +163,7 @@ class WebSocketManager @Inject constructor(
 
     fun disconnect(clearQueue: Boolean = false, reason: String = "User disconnected") {
         isManuallyStopped.set(true)
+        authTimeoutJob?.cancel()
         reconnectJob?.cancel()
         connectJob?.cancel()
         heartbeatJob?.cancel()
@@ -186,7 +194,16 @@ class WebSocketManager @Inject constructor(
         return false
     }
 
-    suspend fun testWebSocketAvailability(wsUrl: String, timeoutMs: Long = 5_000L): Result<Long> {
+    /**
+     * Probes the WebSocket endpoint using OkHttp newWebSocket.
+     * Strictly requires HTTP 101 Switching Protocols for HandshakeSucceeded;
+     * HTTP 200 (e.g. HTML/REST response) is always treated as Failed.
+     * HTTP 401/403 from a ticket-gated /ws endpoint is surfaced explicitly as AuthRequired.
+     */
+    suspend fun testWebSocketAvailability(
+        wsUrl: String,
+        timeoutMs: Long = 5_000L
+    ): WebSocketProbeResult {
         val startedAt = System.currentTimeMillis()
         return withTimeoutOrNull(timeoutMs) {
             suspendCancellableCoroutine { cont ->
@@ -200,25 +217,60 @@ class WebSocketManager @Inject constructor(
                                 completed = true
                                 val latency = System.currentTimeMillis() - startedAt
                                 webSocket.close(1000, "Connection probe")
-                                cont.resume(Result.success(latency))
+                                if (response.code == 101) {
+                                    cont.resume(WebSocketProbeResult.HandshakeSucceeded(latency))
+                                } else {
+                                    cont.resume(
+                                        WebSocketProbeResult.Failed(
+                                            "Expected HTTP 101 WebSocket upgrade, got HTTP ${response.code}",
+                                            response.code
+                                        )
+                                    )
+                                }
                             }
                         }
 
                         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                             if (!completed) {
                                 completed = true
-                                cont.resume(
-                                    Result.failure(
-                                        IllegalStateException(t.message ?: "WebSocket probe failed")
+                                val latency = System.currentTimeMillis() - startedAt
+                                val code = response?.code
+                                val result = when (code) {
+                                    200 -> WebSocketProbeResult.Failed(
+                                        "Endpoint returned HTTP 200 (${response.header("Content-Type") ?: "HTTP"}), not a WebSocket 101 handshake. Verify /ws path.",
+                                        200
                                     )
-                                )
+                                    404 -> WebSocketProbeResult.Failed(
+                                        "WebSocket endpoint not found (HTTP 404). Confirm path is /ws.",
+                                        404
+                                    )
+                                    401 -> WebSocketProbeResult.AuthRequired(
+                                        httpCode = 401,
+                                        latencyMs = latency,
+                                        detail = "WebSocket handshake unauthorized (HTTP 401): ticket required after login"
+                                    )
+                                    403 -> WebSocketProbeResult.AuthRequired(
+                                        httpCode = 403,
+                                        latencyMs = latency,
+                                        detail = "WebSocket handshake forbidden (HTTP 403): ticket or origin rejected"
+                                    )
+                                    in 500..599 -> WebSocketProbeResult.Failed(
+                                        "WebSocket gateway server error (HTTP $code).",
+                                        code
+                                    )
+                                    else -> WebSocketProbeResult.Failed(
+                                        reason = t.message?.take(140) ?: "WebSocket probe failed",
+                                        httpCode = code
+                                    )
+                                }
+                                cont.resume(result)
                             }
                         }
                     }
                 )
                 cont.invokeOnCancellation { ws.cancel() }
             }
-        } ?: Result.failure(IllegalStateException("WebSocket probe timed out after ${timeoutMs}ms"))
+        } ?: WebSocketProbeResult.Failed("WebSocket probe timed out after ${timeoutMs}ms")
     }
 
     private suspend fun performConnectFlow() {
@@ -248,7 +300,7 @@ class WebSocketManager @Inject constructor(
         _connectionState.value = ConnectionState.CONNECTING
         _lastError.value = null
 
-        when (val ticketResult = authenticator.requestSingleUseTicket()) {
+        val ticket = when (val ticketResult = authenticator.requestSingleUseTicket()) {
             is TicketResult.Failure -> {
                 val err = ticketResult.error
                 _lastError.value = err.userMessage
@@ -263,11 +315,13 @@ class WebSocketManager @Inject constructor(
             }
             is TicketResult.Success -> {
                 activeTicket = ticketResult.ticket
+                ticketResult.ticket
             }
         }
 
+        val authenticatedWsUrl = authenticator.buildAuthenticatedWsUrl(server.webSocketUrl, ticket)
         val heartbeatSec = serverConfigDataStore.heartbeatIntervalSeconds.first()
-        client.connect(server.webSocketUrl, heartbeatSec) { rawEvent ->
+        client.connect(authenticatedWsUrl, heartbeatSec) { rawEvent ->
             scope.launch {
                 handleRawSocketEvent(rawEvent, heartbeatSec)
             }
@@ -277,23 +331,12 @@ class WebSocketManager @Inject constructor(
     private suspend fun handleRawSocketEvent(event: SocketRawEvent, heartbeatSec: Long) {
         when (event) {
             is SocketRawEvent.Opened -> {
-                _connectionState.value = ConnectionState.CONNECTED
-                val ticket = activeTicket
-                if (ticket.isNullOrBlank()) {
-                    client.disconnect(4001, "Missing ticket")
-                    scheduleReconnect()
-                    return
-                }
-                _connectionState.value = ConnectionState.AUTHENTICATING
-                val authFrame = authenticator.buildAuthFrame(ticket)
-                // Ticket is single-use: discard immediately after sending auth frame
+                // Single-use ticket was delivered on /ws?ticket=... upgrade; discard immediately
+                // and wait for explicit "auth.success" before displaying ONLINE (AUTHENTICATED).
                 activeTicket = null
                 authenticator.consumeAndDiscardTicket()
-                if (!client.send(authFrame)) {
-                    _lastError.value = "Failed to transmit WebSocket authentication frame."
-                    client.disconnect(4002, "Auth send failed")
-                    scheduleReconnect()
-                }
+                _connectionState.value = ConnectionState.AUTHENTICATING
+                startAuthSuccessWatchdog()
             }
 
             is SocketRawEvent.TextMessage -> {
@@ -304,6 +347,7 @@ class WebSocketManager @Inject constructor(
                 }
                 when (val typed = parsed.getOrThrow()) {
                     is WsIncomingEvent.AuthSuccess -> {
+                        authTimeoutJob?.cancel()
                         reconnectAttempt.set(0)
                         lastPongReceivedAtMs = System.currentTimeMillis()
                         _lastError.value = null
@@ -315,8 +359,10 @@ class WebSocketManager @Inject constructor(
                     }
 
                     is WsIncomingEvent.AuthError -> {
+                        authTimeoutJob?.cancel()
                         val code = typed.payload.code
-                        _lastError.value = typed.payload.message
+                        val errMsg = typed.payload.resolvedMessage
+                        _lastError.value = errMsg
                         activeTicket = null
                         authenticator.consumeAndDiscardTicket()
                         client.disconnect(4003, "Auth rejected")
@@ -324,9 +370,8 @@ class WebSocketManager @Inject constructor(
                         if (code in terminalAuthCodes) {
                             isManuallyStopped.set(true)
                             _connectionState.value = ConnectionState.FAILED
-                            tokenRefreshCoordinator.emitDeviceRevoked(typed.payload.message)
+                            tokenRefreshCoordinator.emitDeviceRevoked(errMsg)
                         } else {
-                            // Refresh token in case access token was revoked/expired, then reconnect
                             tokenRefreshCoordinator.refreshIfNeeded(null)
                             scheduleReconnect()
                         }
@@ -348,10 +393,12 @@ class WebSocketManager @Inject constructor(
             }
 
             is SocketRawEvent.Closing -> {
+                authTimeoutJob?.cancel()
                 heartbeatJob?.cancel()
             }
 
             is SocketRawEvent.Closed -> {
+                authTimeoutJob?.cancel()
                 heartbeatJob?.cancel()
                 activeTicket = null
                 authenticator.consumeAndDiscardTicket()
@@ -363,15 +410,48 @@ class WebSocketManager @Inject constructor(
             }
 
             is SocketRawEvent.Failed -> {
+                authTimeoutJob?.cancel()
                 heartbeatJob?.cancel()
                 activeTicket = null
                 authenticator.consumeAndDiscardTicket()
                 _lastError.value = event.errorMessage
                 if (!isManuallyStopped.get()) {
-                    scheduleReconnect()
+                    when (event.httpCode) {
+                        200, 404 -> {
+                            // Misconfigured or non-WebSocket endpoint (e.g. HTML 200 SPA fallback or 404)
+                            isManuallyStopped.set(true)
+                            _connectionState.value = ConnectionState.FAILED
+                        }
+                        401 -> {
+                            tokenRefreshCoordinator.refreshIfNeeded(null)
+                            scheduleReconnect()
+                        }
+                        403 -> {
+                            val refreshed = tokenRefreshCoordinator.refreshIfNeeded(null)
+                            if (refreshed == null) {
+                                isManuallyStopped.set(true)
+                                _connectionState.value = ConnectionState.FAILED
+                            } else {
+                                scheduleReconnect()
+                            }
+                        }
+                        else -> scheduleReconnect()
+                    }
                 } else if (_connectionState.value != ConnectionState.FAILED) {
                     _connectionState.value = ConnectionState.DISCONNECTED
                 }
+            }
+        }
+    }
+
+    private fun startAuthSuccessWatchdog(timeoutMs: Long = 10_000L) {
+        authTimeoutJob?.cancel()
+        authTimeoutJob = scope.launch {
+            delay(timeoutMs)
+            if (_connectionState.value == ConnectionState.AUTHENTICATING && !isManuallyStopped.get()) {
+                _lastError.value = "Timed out waiting for WebSocket auth.success confirmation."
+                client.disconnect(4004, "Auth timeout")
+                scheduleReconnect()
             }
         }
     }
@@ -429,6 +509,7 @@ class WebSocketManager @Inject constructor(
     }
 
     private fun closeCurrentInternal() {
+        authTimeoutJob?.cancel()
         heartbeatJob?.cancel()
         reconnectJob?.cancel()
         connectJob?.cancel()

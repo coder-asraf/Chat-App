@@ -1,6 +1,6 @@
 # CipherLink — Android Private Communication Client
 
-**CipherLink** is a native Kotlin + Jetpack Compose + Material 3 private communication Android client built to integrate directly with an existing **Go private communication backend** via REST (`/api/v1/`), real-time WebSocket relay (`/api/v1/ws`), and WebRTC (`audio`/`video` calls + P2P `DataChannel` file transfers).
+**CipherLink** is a native Kotlin + Jetpack Compose + Material 3 private communication Android client built to integrate directly with an existing **Go private communication backend** via REST (`/api/v1/`), real-time WebSocket relay (`/ws`), and WebRTC (`audio`/`video` calls + P2P `DataChannel` file transfers).
 
 ---
 
@@ -18,10 +18,10 @@
 
 ## 2. Configuring the Backend REST URL
 
-Server endpoints are **never hardcoded** — they are configured at runtime from **Screen 2 (`Server Configuration`)** and persisted locally via Jetpack DataStore (`ServerConfigDataStore`):
+Server endpoints can be configured at runtime from **Screen 2 (`Server Configuration`)** (prefilled on first launch from `BuildConfig` production defaults) and persisted locally via Jetpack DataStore (`ServerConfigDataStore`):
 
 - **Production / Staging (HTTPS required by default)**:
-  - Example REST Base URL: `https://chat.example.com/api/v1` (automatically normalized to `https://chat.example.com/api/v1/`)
+  - Production REST Base URL: `https://chat.asrafmansuri.com.np/api/v1` (normalized to `https://chat.asrafmansuri.com.np/api/v1/`)
 - **Local Development / Emulator (Trusted LAN / Dev Mode)**:
   - Toggle **Trusted LAN / Dev Mode (HTTP & WS)** ON in `Server Configuration`.
   - Plaintext HTTP is only permitted when Trusted LAN / Dev Mode is enabled **and** the host is a local/private address (`10.0.2.2`, `localhost`, `127.0.0.1`, `192.168.*.*`, `10.*.*.*`, `172.16-31.*.*`). Public domain plaintext `http://` URLs are always blocked.
@@ -30,11 +30,11 @@ Server endpoints are **never hardcoded** — they are configured at runtime from
 
 ## 3. Configuring the WebSocket URL
 
-In **Server Configuration**, enter the full WebSocket endpoint matching your backend:
+In **Server Configuration**, enter the full WebSocket endpoint matching the Go backend (`GET /ws`, never `/wss/v1` or `/api/v1/ws`):
 
-- **Production**: `wss://chat.example.com/api/v1/ws`
-- **Android Emulator + local Go server**: `ws://10.0.2.2:8080/api/v1/ws` (with Trusted LAN / Dev Mode enabled)
-- **Physical Device on LAN**: `ws://<LAN_IP>:8080/api/v1/ws` (with Trusted LAN / Dev Mode enabled)
+- **Production**: `wss://chat.asrafmansuri.com.np/ws`
+- **Android Emulator + local Go server**: `ws://10.0.2.2:8080/ws` (with Trusted LAN / Dev Mode enabled)
+- **Physical Device on LAN**: `ws://<LAN_IP>:8080/ws` (with Trusted LAN / Dev Mode enabled)
 
 WebSocket heartbeat interval (`10s–90s`, default `30s`) can be adjusted anytime in **Settings**.
 
@@ -62,7 +62,7 @@ Only after all required steps pass can you save and proceed to **Login** or **Re
 2. Launch an **Android Emulator (API 26+)**.
 3. In CipherLink → **Server Configuration**:
    - **REST API Base URL**: `http://10.0.2.2:8080/api/v1`
-   - **WebSocket URL**: `ws://10.0.2.2:8080/api/v1/ws`
+   - **WebSocket URL**: `ws://10.0.2.2:8080/ws`
    - Enable **Trusted LAN / Dev Mode**.
 4. Tap **Test Connection & Save**, then register or sign in.
 
@@ -74,12 +74,12 @@ Only after all required steps pass can you save and proceed to **Login** or **Re
 
 - **Option A — Public / Reverse-Proxied TLS (Recommended)**:
   - Host your Go backend behind TLS (Caddy/Nginx/Cloudflare/Tailscale Funnel) on `https://` + `wss://`.
-  - Enter `https://your-domain.tld/api/v1` and `wss://your-domain.tld/api/v1/ws` (leave Trusted LAN / Dev Mode OFF).
+  - Enter `https://your-domain.tld/api/v1` and `wss://your-domain.tld/ws` (leave Trusted LAN / Dev Mode OFF).
 - **Option B — Local Wi-Fi LAN**:
   - Ensure your computer and phone are on the same Wi-Fi network and firewall allows the Go port (e.g. `8080`).
-  - Enter your machine's LAN IP (e.g. `http://192.168.1.50:8080/api/v1` and `ws://192.168.1.50:8080/api/v1/ws`) with **Trusted LAN / Dev Mode** enabled.
+  - Enter your machine's LAN IP (e.g. `http://192.168.1.50:8080/api/v1` and `ws://192.168.1.50:8080/ws`) with **Trusted LAN / Dev Mode** enabled.
 - **USB Port Forwarding Alternative (`adb reverse`)**:
-  - Run `adb reverse tcp:8080 tcp:8080` and configure `http://127.0.0.1:8080/api/v1` + `ws://127.0.0.1:8080/api/v1/ws` with **Trusted LAN / Dev Mode** enabled.
+  - Run `adb reverse tcp:8080 tcp:8080` and configure `http://127.0.0.1:8080/api/v1` + `ws://127.0.0.1:8080/ws` with **Trusted LAN / Dev Mode** enabled.
 
 ---
 
@@ -147,6 +147,6 @@ Output path:
 
 The following components run outside the Android APK and must be hosted separately:
 
-1. **Go Private Communication Backend**: Required for live multi-user authentication, user discovery, contact requests, WebSocket ticket issuance (`POST /api/v1/auth/ws-ticket`), real-time message/signaling relay (`/api/v1/ws`), and transfer metadata registration (`/api/v1/transfers`).
+1. **Go Private Communication Backend**: Required for live multi-user authentication, user discovery, contact requests, WebSocket ticket issuance (`POST /api/v1/auth/ws-ticket`), real-time message/signaling relay (`GET /ws?ticket=...`), and transfer metadata registration (`/api/v1/transfers`).
 2. **STUN / TURN Server (e.g. coturn)**: Required when peers are behind restrictive mobile/corporate NATs or firewalls that block direct peer-to-peer UDP/ICE hole-punching for calls and WebRTC DataChannel file transfers.
 3. **Optional Relay Fallback / Push Notification Gateway (FCM)**: Advertised dynamically via `/api/v1/server/features` (`relay_fallback`, `push_notifications`). CipherLink works fully for foreground and active-service delivery via WebSocket without Google/Firebase dependencies; background wake-ups when the OS terminates idle sockets depend on optional external push infrastructure.

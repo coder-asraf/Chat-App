@@ -6,11 +6,11 @@ This document specifies the exact REST and WebSocket protocol implemented by the
 
 ## 1. Transport, Base URL, & Authentication Model
 
-- **REST Base URL**: Configurable per server profile via `ServerConfigScreen`, normalized to end with `/api/v1/` (e.g. `https://chat.example.com/api/v1/`).
-- **WebSocket URL**: Configurable per server profile (e.g. `wss://chat.example.com/api/v1/ws`).
+- **REST Base URL**: Configurable per server profile via `ServerConfigScreen`, normalized to end with `/api/v1/` (confirmed production default: `https://chat.asrafmansuri.com.np/api/v1/`).
+- **WebSocket URL**: Configurable per server profile at `/ws` (confirmed production default: `wss://chat.asrafmansuri.com.np/ws`; never `/wss/v1` or `/api/v1/ws`).
 - **TLS Policy**: HTTPS/WSS is enforced by default. Plaintext HTTP/WS is rejected unless **Trusted LAN / Dev Mode** (`allowInsecure = true`) is explicitly enabled for local/private hosts (`10.0.2.2`, `localhost`, `127.0.0.1`, `192.168.x.x`, `10.x.x.x`, `172.16–31.x.x`).
 - **REST Authentication**: `Authorization: Bearer <access_token>` header attached automatically to all protected endpoints. Token refresh (`POST /auth/refresh`) uses a synchronized `Mutex` in `TokenRefreshCoordinator` and OkHttp `Authenticator` (`SynchronizedTokenAuthenticator`) for transparent refresh token rotation on HTTP `401`.
-- **WebSocket Authentication**: Single-use WebSocket ticket obtained via `POST /auth/ws-ticket` (short-lived, e.g. 30s), transmitted in the first JSON frame `{ "event": "auth", ... }` immediately after socket open. No JWTs are ever sent in WebSocket query parameters or upgrade headers.
+- **WebSocket Authentication**: Single-use WebSocket ticket obtained via `POST /api/v1/auth/ws-ticket` (short-lived, e.g. 30s), attached as `/ws?ticket=<ticket>` during the OkHttp WebSocket HTTP 101 upgrade handshake. The client transitions to `AUTHENTICATING` on open and only transitions to `AUTHENTICATED` (`ONLINE`) upon receiving `"auth.success"`.
 
 ---
 
@@ -51,9 +51,10 @@ All non-2xx responses are parsed by `SafeApiCaller` using:
 - **Response (`200`)**:
 ```json
 {
-  "status": "ok",
-  "version": "1.4.0",
-  "uptime_seconds": 120
+  "database": { "connected": true, "migrations": 1 },
+  "status": "healthy",
+  "timestamp": "2026-12-10T10:00:00Z",
+  "websocket": { "active_connections": 1, "status": "ready" }
 }
 ```
 
@@ -62,11 +63,11 @@ All non-2xx responses are parsed by `SafeApiCaller` using:
 - **Response (`200`)**:
 ```json
 {
-  "name": "GoPrivate Node",
-  "version": "1.4.0",
-  "description": "Optional server description",
+  "server_name": "AegisRelay Private Node",
   "registration_enabled": true,
-  "max_file_size_bytes": 104857600
+  "maintenance_mode": false,
+  "setup_required": false,
+  "api_version": "v1"
 }
 ```
 
@@ -75,15 +76,10 @@ All non-2xx responses are parsed by `SafeApiCaller` using:
 - **Response (`200`)**:
 ```json
 {
-  "registration": true,
-  "messaging": true,
-  "voice_calls": true,
-  "video_calls": true,
-  "file_transfer": true,
-  "webrtc_data_channel": true,
-  "relay_fallback": false,
-  "push_notifications": false,
-  "e2ee": true
+  "max_transfer_size": 104857600,
+  "registration_enabled": true,
+  "webrtc_file_transfer": true,
+  "websocket_gateway": true
 }
 ```
 
@@ -93,9 +89,9 @@ All non-2xx responses are parsed by `SafeApiCaller` using:
 ```json
 {
   "ice_servers": [
-    { "urls": ["stun:stun.example.com:3478"] },
-    { "urls": ["turn:turn.example.com:3478"], "username": "u", "credential": "p" }
-  ]
+    { "urls": ["stun:stun.l.google.com:19302"] }
+  ],
+  "note": "WebRTC DataChannel P2P transfers do not store file bytes on the server. TURN relays are used only when direct P2P traversal fails."
 }
 ```
 
@@ -336,7 +332,7 @@ All non-2xx responses are parsed by `SafeApiCaller` using:
 
 ---
 
-## 4. WebSocket Protocol (`/api/v1/ws`)
+## 4. WebSocket Protocol (`/ws`)
 
 ### 4.1 Standard Event Envelope
 
@@ -356,21 +352,21 @@ Unknown event names are parsed into `WsIncomingEvent.Unknown` without failing th
 ### 4.2 Connection Lifecycle & Reconnection
 
 1. Client calls `POST /api/v1/auth/ws-ticket` with `Authorization: Bearer <access_token>`.
-2. Client opens WebSocket to `<webSocketUrl>`.
-3. On open (`ConnectionState.AUTHENTICATING`), client sends `{ "event": "auth", "payload": { "ticket": "..." } }` and immediately discards the single-use ticket.
-4. On `auth.success`, client enters `ConnectionState.AUTHENTICATED`, flushes queued outgoing frames (`OutgoingEventQueue`), emits `authenticatedEvents` to resubscribe contact presence & sync pending local outbox messages, and starts the configurable heartbeat watchdog (`ping` every `N` seconds, default `30s`; reconnects if no `pong` arrives within `2 * N + 5s`).
+2. Client opens OkHttp WebSocket to `<webSocketUrl>?ticket=<rfc3986_encoded_ticket>` (e.g. `wss://chat.asrafmansuri.com.np/ws?ticket=...`) and immediately discards the single-use ticket.
+3. On socket open, client enters `ConnectionState.AUTHENTICATING` and waits for the server's `auth.success` frame (never displaying `ONLINE` beforehand).
+4. On `auth.success`, client enters `ConnectionState.AUTHENTICATED` (`ONLINE`), flushes queued outgoing frames (`OutgoingEventQueue`), emits `authenticatedEvents` to resubscribe contact presence & sync pending local outbox messages, and starts the configurable heartbeat watchdog (`ping` every `N` seconds, default `30s`; reconnects if no `pong` arrives within `2 * N + 5s`).
 5. On `auth.error`:
    - Terminal codes (`DEVICE_REVOKED`, `ACCOUNT_SUSPENDED`, `SESSION_REVOKED`, `INVALID_CREDENTIALS`, `TOKEN_REVOKED`) stop auto-reconnect immediately, preserve `ConnectionState.FAILED`, and emit a session revocation alert.
-   - Non-terminal auth errors attempt `TokenRefreshCoordinator.refreshIfNeeded()` and schedule reconnection.
-6. Network drops / socket failures transition to `ConnectionState.RECONNECTING` using bounded exponential backoff with jitter: `min(1000 * 2^min(attempt, 6) + rand(250..1250), 60000)` ms. Connectivity changes via `ConnectivityManager.NetworkCallback` reset attempts and reconnect immediately when online.
+   - Live Go gateway payloads using `{"error": "..."}` or `{"code", "message"}` are surfaced via `WsErrorPayload.resolvedMessage`, attempt `TokenRefreshCoordinator.refreshIfNeeded()`, and schedule reconnection.
+6. HTTP handshake failures (`200 text/html`, `401`, `403`, `404`, `500–599`) are classified explicitly: `200`/`404` or rejected `403` halt reconnection into `ConnectionState.FAILED`; `401` and `5xx` surface explicit error reasons and trigger refresh/backoff reconnect.
+7. Network drops / socket failures transition to `ConnectionState.RECONNECTING` using bounded exponential backoff with jitter: `min(1000 * 2^min(attempt, 6) + rand(250..1250), 60000)` ms. Connectivity changes via `ConnectivityManager.NetworkCallback` reset attempts and reconnect immediately when online.
 
 ### 4.3 Event Catalog
 
 | Event | Direction | Payload Fields | Purpose & Ack Behavior |
 |---|---|---|---|
-| `auth` | Client → Server | `ticket` | First-frame ticket authentication |
-| `auth.success` | Server → Client | `user_id`, `device_id`, `connection_id` | Transitions socket to `AUTHENTICATED` |
-| `auth.error` | Server → Client | `code`, `message` | Handles fatal revocation or triggers refresh/reconnect |
+| `auth.success` | Server → Client | `user_id`, `device_id`, `connection_id` | Transitions socket to `AUTHENTICATED` (`ONLINE`) |
+| `auth.error` | Server → Client | `error` or `code`, `message` | Handles fatal revocation or triggers refresh/reconnect |
 | `ping` | Client → Server | `{}` | Application-level keepalive probe |
 | `pong` | Server → Client | `{}` | Resets heartbeat watchdog timer |
 | `presence.subscribe` | Client → Server | `user_ids: string[]` | Subscribes to contact online/offline events |
