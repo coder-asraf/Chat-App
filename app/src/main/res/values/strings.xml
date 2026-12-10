@@ -1,0 +1,21 @@
+<resources>
+    <string name="app_name">CipherLink</string>
+    <string name="app_tagline">Zero-Knowledge Private Messaging &amp; Real-Time Calls</string>
+    <string name="channel_messages_name">Encrypted Messages</string>
+    <string name="channel_messages_desc">Notifications for incoming private messages</string>
+    <string name="channel_calls_name">Voice &amp; Video Calls</string>
+    <string name="channel_calls_desc">Incoming and ongoing encrypted call alerts</string>
+    <string name="channel_transfers_name">File Transfers</string>
+    <string name="channel_transfers_desc">Peer-to-peer file transfer progress and requests</string>
+    <string name="channel_connection_name">Connection Status</string>
+    <string name="channel_connection_desc">Real-time WebSocket relay status</string>
+    <string name="action_accept">Accept</string>
+    <string name="action_reject">Decline</string>
+    <string name="action_hangup">Hang Up</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_save">Save</string>
+    <string name="action_test_connection">Test Connection</string>
+    <string name="error_network_generic">Unable to reach server. Check your URL and network.</string>
+    <string name="error_insecure_url">Plaintext HTTP/WS is disabled unless Trusted LAN / Dev mode is enabled.</string>
+</resources>

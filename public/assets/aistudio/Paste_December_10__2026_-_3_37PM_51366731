@@ -1,0 +1,1178 @@
+MASTER DEVELOPMENT PROMPT
+
+Native Android Private Communication Application
+
+Strict Go Backend API + WebSocket + WebRTC Integration
+
+Act as a senior Android architect, Kotlin developer, backend integration engineer, mobile cybersecurity engineer, and real-time communication specialist.
+
+Build a complete native Android private communication application in Android Studio that integrates directly with an existing Go backend and its REST API, SQLite database, and WebSocket gateway.
+
+CRITICAL REQUIREMENT: The Android application must be compatible with the actual Go backend. Do not invent API endpoints, WebSocket events, payload fields, authentication methods, or response formats.
+
+If the backend source code or OpenAPI documentation is available, inspect it first and use its exact implementation.
+
+If generating both projects together, implement the shared API and WebSocket contract defined in this prompt on both sides.
+
+The application must be functional, not a static UI prototype.
+
+---
+
+PART 1 — TECHNOLOGY STACK
+
+Use:
+
+- Kotlin.
+- Android Studio.
+- Jetpack Compose.
+- Material 3.
+- MVVM architecture.
+- Clean Architecture.
+- Kotlin Coroutines.
+- StateFlow.
+- Hilt.
+- Retrofit.
+- OkHttp.
+- Kotlin Serialization or Moshi.
+- Room.
+- DataStore.
+- Android Keystore.
+- WorkManager.
+- Coil.
+- WebRTC Android SDK.
+
+Use compatible stable dependency versions.
+
+Minimum Android SDK: 26.
+
+Target the latest stable Android SDK available when generating the project.
+
+---
+
+PART 2 — BACKEND CONNECTION CONFIGURATION
+
+The application must support user-configurable backend servers.
+
+Create a dedicated server configuration screen.
+
+Fields:
+
+- Server name.
+- REST API base URL.
+- WebSocket URL.
+- Optional server description.
+
+Example configuration:
+
+REST API:
+"https://chat.example.com/api/v1"
+
+WebSocket:
+"wss://chat.example.com/api/v1/ws"
+
+Support:
+
+- Public internet servers.
+- Private LAN servers.
+- Local development servers.
+- Custom ports.
+- Custom domain names.
+- HTTPS and WSS.
+- Server URL editing.
+- Server connection testing.
+
+Only permit HTTP and WS for explicitly enabled development or trusted LAN configurations. Warn users about insecure connections.
+
+Persist the configuration using DataStore.
+
+Never hardcode a backend URL.
+
+Server discovery and validation
+
+When a user saves a server configuration, perform these checks:
+
+1. Validate the URL format.
+2. Call the health endpoint.
+3. Retrieve server information.
+4. Retrieve supported features.
+5. Verify WebSocket availability.
+6. Retrieve RTC configuration when supported.
+7. Display connection status.
+
+Use the following REST endpoints:
+
+Method| Endpoint| Purpose
+GET| "/api/v1/health"| Health check
+GET| "/api/v1/server/info"| Server name and version
+GET| "/api/v1/server/features"| Supported features
+GET| "/api/v1/server/rtc-config"| STUN/TURN configuration
+
+Do not assume every server supports every feature. Use the feature response to enable or disable application functionality.
+
+---
+
+PART 3 — REST API INTEGRATION CONTRACT
+
+Create a dedicated Retrofit API service.
+
+Use a configurable base URL ending in "/api/v1/".
+
+All API calls must use typed request and response models.
+
+3.1 Authentication endpoints
+
+Method| Endpoint| Authentication
+POST| "/auth/register"| Public, if registration enabled
+POST| "/auth/login"| Public
+POST| "/auth/refresh"| Refresh token
+POST| "/auth/logout"| Authenticated
+POST| "/auth/logout-all"| Authenticated
+POST| "/auth/change-password"| Authenticated
+POST| "/auth/ws-ticket"| Authenticated
+GET| "/auth/sessions"| Authenticated
+DELETE| "/auth/sessions/{sessionId}"| Authenticated
+
+Login request
+
+{
+  "username": "alice",
+  "password": "user-password",
+  "device": {
+    "device_name": "Android Phone",
+    "platform": "android",
+    "app_version": "1.0.0"
+  }
+}
+
+Login response
+
+{
+  "access_token": "ACCESS_TOKEN",
+  "refresh_token": "REFRESH_TOKEN",
+  "token_type": "Bearer",
+  "expires_in": 900,
+  "user": {
+    "id": "USER_UUID",
+    "username": "alice",
+    "display_name": "Alice",
+    "status": "active"
+  }
+}
+
+The backend may use a different exact response shape if its existing implementation specifies one. Generate Android models matching the real backend response, not assumptions in this example.
+
+Authentication requirements
+
+Implement:
+
+- Secure access-token storage.
+- Secure refresh-token storage.
+- Access-token expiration handling.
+- Refresh-token rotation.
+- Logout.
+- Logout-all.
+- Session revocation.
+- Automatic authentication retry where safe.
+
+Use a secure token-storage abstraction protected by Android Keystore.
+
+Do not store plaintext tokens in ordinary SharedPreferences or log them.
+
+Prevent multiple simultaneous refresh requests. Use a synchronized token refresh mechanism.
+
+Do not retry non-idempotent requests blindly after an uncertain network failure.
+
+---
+
+3.2 User endpoints
+
+Method| Endpoint| Purpose
+GET| "/users/me"| Retrieve current profile
+PATCH| "/users/me"| Update current profile
+GET| "/users"| Search/list users if permitted
+GET| "/users/{userId}"| View user profile
+
+Use:
+
+- Authorization header.
+- Pagination where supported.
+- Query-based search.
+- Backend permission enforcement.
+
+Example:
+
+"GET /api/v1/users?search=alice&page=1&limit=20"
+
+Only send query parameters supported by the actual backend.
+
+---
+
+3.3 Device endpoints
+
+Method| Endpoint| Purpose
+POST| "/devices/register"| Register Android device
+GET| "/devices"| List registered devices
+GET| "/devices/{deviceId}"| Get device details
+DELETE| "/devices/{deviceId}"| Revoke device
+
+Device registration
+
+Register a device after successful authentication.
+
+Example:
+
+{
+  "device_name": "Samsung Android",
+  "platform": "android",
+  "app_version": "1.0.0",
+  "public_identity_key": "PUBLIC_KEY_DATA"
+}
+
+Use the backend's actual device registration schema.
+
+Do not upload private identity keys.
+
+The device registration process must be idempotent or use a stable device identifier to avoid duplicate registrations.
+
+---
+
+3.4 Contact endpoints
+
+Method| Endpoint| Purpose
+GET| "/contacts"| List contacts
+POST| "/contacts/requests"| Send contact request
+GET| "/contacts/requests"| List incoming/outgoing requests
+POST| "/contacts/requests/{requestId}/accept"| Accept request
+POST| "/contacts/requests/{requestId}/reject"| Reject request
+DELETE| "/contacts/{userId}"| Remove contact
+POST| "/contacts/{userId}/block"| Block user
+DELETE| "/contacts/{userId}/block"| Unblock user
+
+Implement the complete contact lifecycle.
+
+The application must not allow blocked users to initiate conversations or calls if the backend denies those actions.
+
+---
+
+3.5 File-transfer endpoints
+
+Method| Endpoint| Purpose
+POST| "/transfers"| Create transfer session
+GET| "/transfers"| List transfer sessions
+GET| "/transfers/{transferId}"| Get transfer status
+POST| "/transfers/{transferId}/accept"| Accept transfer
+POST| "/transfers/{transferId}/reject"| Reject transfer
+POST| "/transfers/{transferId}/complete"| Complete transfer
+
+Example transfer creation request:
+
+{
+  "recipient_id": "RECIPIENT_UUID",
+  "file_name": "photo.jpg",
+  "mime_type": "image/jpeg",
+  "file_size": 2048000,
+  "checksum": "SHA256_HEX"
+}
+
+The response should contain the transfer ID, status, expiration time, and any required negotiation metadata.
+
+The backend stores transfer metadata only.
+
+Actual file bytes must be transferred through WebRTC DataChannel or the explicitly configured temporary relay.
+
+Do not upload entire files to the REST API unless a separately documented temporary relay endpoint is provided.
+
+---
+
+PART 4 — WEBSOCKET INTEGRATION CONTRACT
+
+This is a core component. Implement it as a dedicated, testable networking module.
+
+Do not mix WebSocket code directly into Compose screens or ViewModels.
+
+Create:
+
+- "WebSocketClient"
+- "WebSocketManager"
+- "WebSocketAuthenticator"
+- "WebSocketEventSerializer"
+- "WebSocketEventRouter"
+- "ConnectionState"
+- "IncomingEventHandler"
+- "OutgoingEventQueue"
+
+4.1 WebSocket URL
+
+Default endpoint:
+
+"wss://SERVER_HOST/api/v1/ws"
+
+The WebSocket URL must be configurable.
+
+The Android client must not append "/ws" automatically if the saved URL already contains the complete endpoint.
+
+Validate the URL and scheme.
+
+4.2 WebSocket authentication lifecycle
+
+Use this exact authentication flow:
+
+Step 1: User logs in using REST.
+
+Step 2: Android receives access and refresh tokens.
+
+Step 3: Android requests a WebSocket ticket.
+
+POST /api/v1/auth/ws-ticket
+Authorization: Bearer ACCESS_TOKEN
+Content-Type: application/json
+
+Example response:
+
+{
+  "ticket": "SINGLE_USE_WS_TICKET",
+  "expires_in": 30
+}
+
+Step 4: Android connects to:
+
+"wss://SERVER_HOST/api/v1/ws"
+
+Step 5: After the WebSocket connection opens, Android sends an authentication event.
+
+{
+  "event": "auth",
+  "event_id": "CLIENT_EVENT_UUID",
+  "payload": {
+    "ticket": "SINGLE_USE_WS_TICKET"
+  }
+}
+
+Step 6: Backend validates the ticket and responds:
+
+{
+  "event": "auth.success",
+  "event_id": "SERVER_EVENT_UUID",
+  "payload": {
+    "user_id": "USER_UUID",
+    "device_id": "DEVICE_UUID",
+    "connection_id": "CONNECTION_UUID"
+  }
+}
+
+Step 7: Android changes connection state to "AUTHENTICATED".
+
+Do not send application events before authentication succeeds.
+
+If authentication fails:
+
+- Close the connection.
+- Discard the expired or consumed ticket.
+- Request a new ticket if the access token remains valid.
+- Refresh authentication if required.
+- Report a useful error.
+
+Never put access tokens, refresh tokens, or passwords in the WebSocket URL.
+
+A WebSocket ticket must be single-use and short-lived.
+
+---
+
+PART 5 — STANDARD WEBSOCKET EVENT FORMAT
+
+Use one consistent event envelope for all application events.
+
+{
+  "event": "event.name",
+  "event_id": "UUID",
+  "timestamp": "2026-12-10T10:00:00Z",
+  "payload": {}
+}
+
+Fields:
+
+Field| Type| Description
+event| String| Event name
+event_id| UUID string| Unique event identifier
+timestamp| ISO-8601 string| Event creation time
+payload| Object| Event-specific content
+
+The backend must return the same envelope format.
+
+If the existing backend uses different field names, follow its actual schema consistently.
+
+Every event must have a typed Kotlin model.
+
+Unknown events must not crash the application. Log a sanitized warning and ignore unsupported events.
+
+Validate all incoming event fields.
+
+---
+
+PART 6 — REQUIRED WEBSOCKET EVENTS
+
+Implement the following event contracts on both Android and backend.
+
+6.1 Authentication events
+
+Direction| Event
+Android → Backend| "auth"
+Backend → Android| "auth.success"
+Backend → Android| "auth.error"
+
+6.2 Presence events
+
+Direction| Event
+Android → Backend| "presence.subscribe"
+Backend → Android| "presence.update"
+Android → Backend| "presence.unsubscribe"
+
+Presence update example:
+
+{
+  "event": "presence.update",
+  "event_id": "UUID",
+  "timestamp": "2026-12-10T10:00:00Z",
+  "payload": {
+    "user_id": "USER_UUID",
+    "device_id": "DEVICE_UUID",
+    "status": "online",
+    "last_seen": null
+  }
+}
+
+Support:
+
+- online
+- offline
+- last_seen
+
+Do not expose presence information to unauthorized users.
+
+6.3 Messaging events
+
+Direction| Event
+Android → Backend| "message.send"
+Backend → Android| "message.receive"
+Android → Backend| "message.ack"
+Backend → Android| "message.delivered"
+Android → Backend| "message.read"
+Backend → Android| "message.error"
+Android → Backend| "typing.start"
+Android → Backend| "typing.stop"
+Backend → Android| "typing.update"
+
+Message send
+
+{
+  "event": "message.send",
+  "event_id": "EVENT_UUID",
+  "timestamp": "2026-12-10T10:00:00Z",
+  "payload": {
+    "message_id": "MESSAGE_UUID",
+    "recipient_id": "RECIPIENT_UUID",
+    "sender_device_id": "DEVICE_UUID",
+    "content_type": "text",
+    "ciphertext": "BASE64_ENCRYPTED_CONTENT",
+    "encryption_version": 1
+  }
+}
+
+The message content must already be encrypted on the sending device.
+
+The backend must not decrypt message payloads.
+
+Message receive
+
+{
+  "event": "message.receive",
+  "event_id": "SERVER_EVENT_UUID",
+  "timestamp": "2026-12-10T10:00:00Z",
+  "payload": {
+    "message_id": "MESSAGE_UUID",
+    "sender_id": "SENDER_UUID",
+    "sender_device_id": "DEVICE_UUID",
+    "recipient_id": "RECIPIENT_UUID",
+    "content_type": "text",
+    "ciphertext": "BASE64_ENCRYPTED_CONTENT",
+    "encryption_version": 1,
+    "sent_at": "2026-12-10T10:00:00Z"
+  }
+}
+
+Message acknowledgement
+
+After receiving an event, the Android client must:
+
+1. Validate the event.
+2. Verify recipient and device information.
+3. Deduplicate by message ID.
+4. Save the encrypted message locally.
+5. Send acknowledgement only after local persistence succeeds.
+
+Example:
+
+{
+  "event": "message.ack",
+  "event_id": "ACK_EVENT_UUID",
+  "timestamp": "2026-12-10T10:00:01Z",
+  "payload": {
+    "message_id": "MESSAGE_UUID",
+    "status": "received"
+  }
+}
+
+The backend responds with:
+
+{
+  "event": "message.delivered",
+  "event_id": "SERVER_EVENT_UUID",
+  "timestamp": "2026-12-10T10:00:01Z",
+  "payload": {
+    "message_id": "MESSAGE_UUID",
+    "recipient_device_id": "DEVICE_UUID",
+    "status": "delivered"
+  }
+}
+
+A delivery acknowledgement must not be sent before successful local persistence.
+
+Message read
+
+{
+  "event": "message.read",
+  "event_id": "EVENT_UUID",
+  "timestamp": "2026-12-10T10:00:02Z",
+  "payload": {
+    "message_id": "MESSAGE_UUID"
+  }
+}
+
+Important delivery policy
+
+The backend does not persist message contents or maintain an offline message queue.
+
+Therefore:
+
+- Persist messages locally on Android.
+- Maintain a local outgoing-message outbox.
+- Retry outgoing messages after reconnection when appropriate.
+- Deduplicate by stable message ID.
+- Display pending, sent, delivered, and failed states accurately.
+- Do not claim that an offline recipient received a message.
+- Clearly display when delivery cannot be confirmed.
+
+For multi-device users, use per-device encrypted message envelopes and device-specific acknowledgements. Do not assume one device acknowledgement means all recipient devices received the message.
+
+---
+
+PART 7 — WEBSOCKET HEARTBEAT
+
+Implement application-level heartbeat events.
+
+Android sends:
+
+{
+  "event": "ping",
+  "event_id": "UUID",
+  "timestamp": "2026-12-10T10:00:00Z",
+  "payload": {}
+}
+
+Backend responds:
+
+{
+  "event": "pong",
+  "event_id": "UUID",
+  "timestamp": "2026-12-10T10:00:00Z",
+  "payload": {}
+}
+
+Also support the WebSocket protocol's native ping/pong frames where supported.
+
+Use a configurable heartbeat interval.
+
+If heartbeat responses stop:
+
+1. Mark the connection unhealthy.
+2. Close the stale connection.
+3. Attempt reconnection.
+4. Request a fresh single-use authentication ticket.
+5. Authenticate again.
+6. Resubscribe to presence.
+7. Resume eligible pending operations.
+
+Do not assume a successful TCP connection means the authenticated WebSocket is healthy.
+
+---
+
+PART 8 — RECONNECTION AND CONNECTION STATE
+
+Create a connection-state model:
+
+enum class ConnectionState {
+    DISCONNECTED,
+    CONNECTING,
+    CONNECTED,
+    AUTHENTICATING,
+    AUTHENTICATED,
+    RECONNECTING,
+    FAILED
+}
+
+Implement:
+
+- Exponential backoff.
+- Random jitter.
+- Maximum retry interval.
+- Network availability detection.
+- Authentication recovery.
+- Connection cleanup.
+- Duplicate connection prevention.
+- Application lifecycle awareness.
+
+On reconnection:
+
+1. Verify server identity.
+2. Check access-token validity.
+3. Request a fresh WebSocket ticket.
+4. Connect.
+5. Authenticate.
+6. Resubscribe to required presence events.
+7. Reconcile pending local message states.
+8. Resume permitted transfer signaling.
+
+Do not endlessly reconnect after explicit logout, revoked device, account suspension, or invalid credentials.
+
+Do not assume WebSocket connections survive Android background restrictions. Use appropriate push notification and foreground-service mechanisms.
+
+---
+
+PART 9 — CALL SIGNALING EVENTS
+
+Use WebSocket for signaling only.
+
+Use WebRTC for actual audio and video transport.
+
+Implement:
+
+Direction| Event
+Android → Backend| "call.offer"
+Backend → Android| "call.incoming"
+Android → Backend| "call.answer"
+Backend → Android| "call.answered"
+Android → Backend| "call.ice_candidate"
+Backend → Android| "call.ice_candidate"
+Android → Backend| "call.reject"
+Android → Backend| "call.end"
+Backend → Android| "call.ended"
+Backend → Android| "call.error"
+
+Call offer
+
+{
+  "event": "call.offer",
+  "event_id": "UUID",
+  "timestamp": "2026-12-10T10:00:00Z",
+  "payload": {
+    "call_id": "CALL_UUID",
+    "recipient_id": "RECIPIENT_UUID",
+    "call_type": "video",
+    "sdp": "WEBRTC_SESSION_DESCRIPTION"
+  }
+}
+
+Incoming call
+
+{
+  "event": "call.incoming",
+  "event_id": "UUID",
+  "timestamp": "2026-12-10T10:00:00Z",
+  "payload": {
+    "call_id": "CALL_UUID",
+    "caller_id": "CALLER_UUID",
+    "call_type": "video",
+    "sdp": "WEBRTC_SESSION_DESCRIPTION"
+  }
+}
+
+Call answer
+
+{
+  "event": "call.answer",
+  "event_id": "UUID",
+  "timestamp": "2026-12-10T10:00:02Z",
+  "payload": {
+    "call_id": "CALL_UUID",
+    "sdp": "WEBRTC_SESSION_DESCRIPTION"
+  }
+}
+
+ICE candidate
+
+{
+  "event": "call.ice_candidate",
+  "event_id": "UUID",
+  "timestamp": "2026-12-10T10:00:03Z",
+  "payload": {
+    "call_id": "CALL_UUID",
+    "candidate": "ICE_CANDIDATE_STRING",
+    "sdp_mid": "0",
+    "sdp_mline_index": 0
+  }
+}
+
+End call
+
+{
+  "event": "call.end",
+  "event_id": "UUID",
+  "timestamp": "2026-12-10T10:05:00Z",
+  "payload": {
+    "call_id": "CALL_UUID",
+    "reason": "user_hangup"
+  }
+}
+
+Support:
+
+- Incoming calls.
+- Outgoing calls.
+- Call acceptance.
+- Call rejection.
+- Call termination.
+- ICE candidate exchange.
+- SDP offer/answer.
+- Network changes.
+- ICE restart when appropriate.
+- Call timeout.
+- Busy state.
+- Duplicate signaling protection.
+- Call cleanup.
+
+Buffer ICE candidates until the remote SDP description has been applied.
+
+Validate call participants and call IDs.
+
+A WebSocket disconnection must not automatically be interpreted as a successful call termination. Apply explicit call-state and timeout handling.
+
+---
+
+PART 10 — FILE TRANSFER SIGNALING
+
+Use WebSocket for transfer coordination.
+
+Use WebRTC DataChannel for actual file bytes.
+
+Implement:
+
+Direction| Event
+Android → Backend| "file.offer"
+Backend → Android| "file.incoming"
+Android → Backend| "file.accept"
+Android → Backend| "file.reject"
+Android → Backend| "file.progress"
+Android → Backend| "file.complete"
+Backend → Android| "file.status"
+Backend → Android| "file.error"
+
+Example:
+
+{
+  "event": "file.offer",
+  "event_id": "UUID",
+  "timestamp": "2026-12-10T10:00:00Z",
+  "payload": {
+    "transfer_id": "TRANSFER_UUID",
+    "recipient_id": "RECIPIENT_UUID",
+    "file_name": "video.mp4",
+    "mime_type": "video/mp4",
+    "file_size": 25000000,
+    "checksum": "SHA256_HEX"
+  }
+}
+
+The receiving device must display an incoming transfer request.
+
+When accepted:
+
+1. Update the transfer session through the REST API.
+2. Send the WebSocket acceptance event.
+3. Negotiate WebRTC.
+4. Establish DataChannel.
+5. Transfer file in chunks.
+6. Verify checksum.
+7. Save locally.
+8. Notify completion through REST and WebSocket.
+
+Use bounded buffers and streaming I/O.
+
+Do not load large files entirely into memory.
+
+Implement transfer cancellation, timeout, retry, and cleanup.
+
+Temporary relay fallback must never permanently store file contents.
+
+---
+
+PART 11 — WEBRTC CONFIGURATION
+
+Fetch RTC settings from:
+
+"GET /api/v1/server/rtc-config"
+
+Example response:
+
+{
+  "ice_servers": [
+    {
+      "urls": [
+        "stun:stun.example.com:3478"
+      ]
+    },
+    {
+      "urls": [
+        "turn:turn.example.com:3478"
+      ],
+      "username": "TEMPORARY_USERNAME",
+      "credential": "TEMPORARY_CREDENTIAL"
+    }
+  ]
+}
+
+Use the actual backend response model.
+
+Implement:
+
+- STUN.
+- TURN.
+- ICE.
+- SDP.
+- Audio streams.
+- Video streams.
+- DataChannels.
+
+Support adaptive video quality based on:
+
+- Available bitrate.
+- Packet loss.
+- Jitter.
+- Round-trip time.
+- Frame rate.
+- Network type.
+
+Prioritize connection stability over resolution.
+
+---
+
+PART 12 — END-TO-END ENCRYPTION
+
+Do not invent a custom encryption protocol.
+
+Use a maintained, reviewed implementation of an established end-to-end encryption protocol, preferably Signal Protocol where compatible.
+
+Support:
+
+- Identity keys.
+- Signed prekeys.
+- One-time prekeys where supported.
+- Session establishment.
+- Message encryption.
+- Message decryption.
+- Key verification.
+- Device-specific sessions.
+- Key rotation.
+- Device revocation.
+- Multi-device encryption.
+
+Never upload private keys in plaintext.
+
+Do not claim E2EE until the cryptographic implementation is integrated and tested.
+
+The backend should route encrypted payloads without accessing plaintext.
+
+---
+
+PART 13 — LOCAL DATABASE
+
+Use Room.
+
+Create entities:
+
+- UserEntity
+- ConversationEntity
+- MessageEntity
+- ContactEntity
+- DeviceEntity
+- TransferEntity
+- CallHistoryEntity
+- PendingOperationEntity
+
+MessageEntity fields should include:
+
+- messageId
+- conversationId
+- senderId
+- recipientId
+- encryptedPayload
+- contentType
+- timestamp
+- deliveryStatus
+- isOutgoing
+- encryptionVersion
+
+Store local message history and media references on the device.
+
+Use transactions when updating message status.
+
+Implement database migrations.
+
+Namespace local data by server identity and account ID.
+
+Never accidentally mix data belonging to different server configurations.
+
+---
+
+PART 14 — UI AND APPLICATION SCREENS
+
+Create a polished native Material 3 interface.
+
+Screens:
+
+1. Splash screen.
+2. Server configuration.
+3. Server connection test.
+4. Login.
+5. Registration, if enabled.
+6. Chats.
+7. Conversation.
+8. Contacts.
+9. Contact requests.
+10. User profile.
+11. Incoming call.
+12. Active audio call.
+13. Active video call.
+14. Transfer manager.
+15. Incoming file request.
+16. Registered devices.
+17. Active sessions.
+18. Settings.
+19. Storage management.
+20. About.
+
+Implement dark and light themes.
+
+Use real repository data, not mock data.
+
+Every visible action must work or clearly show that the feature is unavailable.
+
+---
+
+PART 15 — BACKGROUND OPERATIONS
+
+Implement:
+
+- Message notification handling.
+- Incoming call notifications.
+- Transfer notifications.
+- Connection status notifications.
+- Background synchronization where permitted.
+
+Respect Android background execution restrictions.
+
+Use push notifications for reliable background wake-up when configured.
+
+Do not assume that a permanent WebSocket connection is guaranteed while the app is backgrounded.
+
+Use foreground services only when allowed and necessary for active calls or user-visible ongoing transfers.
+
+Request notification, microphone, camera, and other permissions at the point where they are needed.
+
+---
+
+PART 16 — EXACT BACKEND COMPATIBILITY REQUIREMENTS
+
+This section is mandatory.
+
+The Android application must be tested against the Go backend.
+
+Create an API compatibility document containing:
+
+- REST endpoint.
+- HTTP method.
+- Request schema.
+- Response schema.
+- Authentication requirement.
+- Error responses.
+- WebSocket event.
+- Event direction.
+- Event payload.
+- Expected acknowledgement.
+- Reconnection behavior.
+
+Do not implement an endpoint that does not exist in the backend.
+
+Do not silently rename WebSocket events.
+
+Do not silently change JSON field names.
+
+Do not assume a successful HTTP status means the operation completed if the response indicates otherwise.
+
+If a mismatch is found:
+
+1. Inspect the backend implementation.
+2. Determine the canonical contract.
+3. Update Android models and calls.
+4. Update backend only if the agreed API contract requires it.
+5. Add a compatibility test.
+
+Use the same UUID conventions and timestamp formats on both systems.
+
+Use consistent error responses.
+
+Example:
+
+{
+  "error": {
+    "code": "AUTHENTICATION_REQUIRED",
+    "message": "Authentication is required"
+  }
+}
+
+Handle:
+
+- 400 Bad Request.
+- 401 Unauthorized.
+- 403 Forbidden.
+- 404 Not Found.
+- 409 Conflict.
+- 422 Validation Error.
+- 429 Rate Limited.
+- 500 Internal Server Error.
+- Network timeout.
+- DNS failure.
+- Connection refused.
+- WebSocket closure.
+- Malformed JSON.
+
+Never display raw internal stack traces to users.
+
+---
+
+PART 17 — AUTOMATED TESTING
+
+Implement:
+
+REST tests
+
+- Server health.
+- Server information.
+- Login.
+- Registration.
+- Token refresh.
+- Logout.
+- Profile retrieval.
+- Device registration.
+- Device revocation.
+- Contact requests.
+- Contact acceptance.
+- Transfer creation.
+- Transfer acceptance.
+
+WebSocket tests
+
+- Successful ticket request.
+- Successful connection.
+- Authentication success.
+- Authentication failure.
+- Expired ticket.
+- Duplicate ticket.
+- Message sending.
+- Message receiving.
+- Message acknowledgement.
+- Presence subscription.
+- Heartbeat.
+- Unexpected disconnect.
+- Reconnection.
+- Call signaling.
+- File signaling.
+- Unknown event.
+- Malformed event.
+- Revoked session.
+
+Local database tests
+
+- Message insertion.
+- Message deduplication.
+- Message status update.
+- Pending operation persistence.
+- Database migration.
+- Account isolation.
+- Server isolation.
+
+UI tests
+
+- Server configuration.
+- Login.
+- Chat list.
+- Message composition.
+- Incoming call.
+- File-transfer request.
+- Settings navigation.
+
+---
+
+PART 18 — FINAL DELIVERABLES
+
+Generate a complete Android Studio project.
+
+Provide:
+
+1. Full Kotlin source code.
+2. Jetpack Compose UI.
+3. Gradle configuration.
+4. Room database and migrations.
+5. DataStore configuration.
+6. REST API client.
+7. WebSocket client.
+8. Typed WebSocket event models.
+9. WebSocket authentication.
+10. Reconnection manager.
+11. Message repository and local outbox.
+12. Contact management.
+13. Device registration.
+14. File-transfer integration.
+15. WebRTC calling integration.
+16. Encryption integration boundary.
+17. Android notification handling.
+18. Unit tests.
+19. Integration tests.
+20. README.
+
+The README must explain:
+
+- How to open the project in Android Studio.
+- How to configure the backend URL.
+- How to configure the WebSocket URL.
+- How to test the connection.
+- How to run on an emulator.
+- How to run on a physical device.
+- How to build a debug APK.
+- How to build a release APK.
+- How to configure WebRTC and TURN.
+- Which features are fully implemented.
+- Which features still require external infrastructure.
+
+Before finishing:
+
+- Build the application.
+- Run unit tests.
+- Run UI tests where possible.
+- Verify all API endpoints against the backend.
+- Verify WebSocket authentication.
+- Verify every event payload.
+- Verify reconnect behavior.
+- Verify local message persistence.
+- Fix compilation and integration errors.
+
+FINAL RULE: Do not deliver a frontend-only demo. Deliver a native Android application that communicates with the actual Go backend using matching REST endpoints and a matching WebSocket protocol.

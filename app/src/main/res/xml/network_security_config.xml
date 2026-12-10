@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- HTTPS/WSS is enforced by default in ServerUrlValidator.
+         Cleartext HTTP/WS is allowed at the transport layer solely so users
+         who explicitly opt into Local Dev / Trusted LAN mode can connect to
+         private 10.x / 192.168.x / 10.0.2.2 / localhost Go servers. -->
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+            <certificates src="user" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>
