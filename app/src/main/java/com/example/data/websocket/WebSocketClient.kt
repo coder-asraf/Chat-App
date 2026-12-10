@@ -6,6 +6,7 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Named
 import javax.inject.Singleton
@@ -29,6 +30,7 @@ class WebSocketClient @Inject constructor(
     @Volatile
     private var webSocket: WebSocket? = null
     private val lock = Any()
+    private val connectionGeneration = AtomicLong(0L)
 
     fun connect(
         wsUrl: String,
@@ -36,8 +38,10 @@ class WebSocketClient @Inject constructor(
         listener: (SocketRawEvent) -> Unit
     ) {
         synchronized(lock) {
-            webSocket?.cancel()
+            val generation = connectionGeneration.incrementAndGet()
+            val previousSocket = webSocket
             webSocket = null
+            previousSocket?.cancel()
 
             val client = baseOkHttpClient.newBuilder()
                 .pingInterval(pingIntervalSeconds, TimeUnit.SECONDS)
@@ -51,22 +55,31 @@ class WebSocketClient @Inject constructor(
                 request,
                 object : WebSocketListener() {
                     override fun onOpen(webSocket: WebSocket, response: Response) {
+                        if (connectionGeneration.get() != generation) {
+                            webSocket.cancel()
+                            return
+                        }
                         listener(SocketRawEvent.Opened)
                     }
 
                     override fun onMessage(webSocket: WebSocket, text: String) {
+                        if (connectionGeneration.get() != generation) return
                         listener(SocketRawEvent.TextMessage(text))
                     }
 
                     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                        if (connectionGeneration.get() != generation) return
+                        webSocket.close(code, reason)
                         listener(SocketRawEvent.Closing(code, reason))
                     }
 
                     override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                        if (connectionGeneration.get() != generation) return
                         listener(SocketRawEvent.Closed(code, reason))
                     }
 
                     override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                        if (connectionGeneration.get() != generation) return
                         val code = response?.code
                         val contentType = response?.header("Content-Type")
                         val message = when (code) {
@@ -92,8 +105,10 @@ class WebSocketClient @Inject constructor(
 
     fun disconnect(code: Int = 1000, reason: String = "Client closed") {
         synchronized(lock) {
-            webSocket?.close(code, reason)
+            connectionGeneration.incrementAndGet()
+            val currentSocket = webSocket
             webSocket = null
+            currentSocket?.close(code, reason)
         }
     }
 }

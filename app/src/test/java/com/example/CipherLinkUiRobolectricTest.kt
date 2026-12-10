@@ -144,7 +144,7 @@ class CipherLinkUiRobolectricTest {
             okHttp
         )
         val notifHelper = NotificationHelper(context)
-        val serverRepo = ServerRepository(serverDataStore, baseUrlProvider, safeApiCaller, wsManager, moshi)
+        val serverRepo = ServerRepository(serverDataStore, baseUrlProvider, safeApiCaller, wsManager, tokenStore, moshi)
         val authRepo = AuthAndDeviceRepository(
             api, safeApiCaller, tokenStore, refreshCoordinator, serverDataStore, crypto, wsManager,
             db.userDao(), db.deviceDao(), db.conversationDao(), db.messageDao(),

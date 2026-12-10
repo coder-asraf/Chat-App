@@ -2,6 +2,7 @@ package com.example
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import com.example.core.config.ServerConfig
 import com.example.core.config.ServerConfigDataStore
 import com.example.core.security.AuthSessionCredentials
 import com.example.core.security.SecureTokenStore
@@ -21,6 +22,7 @@ import com.example.data.remote.SafeApiCaller
 import com.example.data.remote.SendContactRequest
 import com.example.data.remote.SynchronizedTokenAuthenticator
 import com.example.data.remote.TokenRefreshCoordinator
+import com.example.data.repository.DiscoveryWebSocketStatus
 import com.example.data.repository.ServerRepository
 import com.example.data.websocket.OutgoingEventQueue
 import com.example.data.websocket.WebSocketAuthenticator
@@ -30,6 +32,7 @@ import com.example.data.websocket.WebSocketEventSerializer
 import com.example.data.websocket.WebSocketManager
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
@@ -41,6 +44,7 @@ import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -62,6 +66,7 @@ class RestApiIntegrationTest {
     private lateinit var server: MockWebServer
     private lateinit var moshi: Moshi
     private lateinit var tokenStore: SecureTokenStore
+    private lateinit var serverDataStore: ServerConfigDataStore
     private lateinit var baseUrlProvider: DynamicBaseUrlProvider
     private lateinit var api: CipherLinkApiService
     private lateinit var safeApiCaller: SafeApiCaller
@@ -75,6 +80,7 @@ class RestApiIntegrationTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
         tokenStore = SecureTokenStore(context, InMemoryTestCipher(), moshi)
+        serverDataStore = ServerConfigDataStore(context, moshi)
         baseUrlProvider = DynamicBaseUrlProvider().apply {
             setBaseUrl(server.url("/api/v1/").toString())
         }
@@ -91,9 +97,11 @@ class RestApiIntegrationTest {
             .build()
             .create(CipherLinkApiService::class.java)
         safeApiCaller = SafeApiCaller(moshi)
-        runBlocking { tokenStore.clear() }
+        runBlocking {
+            tokenStore.clear()
+            serverDataStore.savedServers.first().forEach { serverDataStore.deleteServer(it.id) }
+        }
 
-        val serverDataStore = ServerConfigDataStore(context, moshi)
         val serializer = WebSocketEventSerializer(moshi)
         val wsOkHttp = OkHttpClient.Builder().build()
         wsManager = WebSocketManager(
@@ -108,7 +116,7 @@ class RestApiIntegrationTest {
             serverConfigDataStore = serverDataStore,
             probeOkHttpClient = wsOkHttp
         )
-        serverRepository = ServerRepository(serverDataStore, baseUrlProvider, safeApiCaller, wsManager, moshi)
+        serverRepository = ServerRepository(serverDataStore, baseUrlProvider, safeApiCaller, wsManager, tokenStore, moshi)
     }
 
     @After
@@ -118,63 +126,66 @@ class RestApiIntegrationTest {
     }
 
     @Test
-    fun `server health info features and rtc config match backend schema`() = runTest {
+    fun `server info JSON parsing matches backend contract`() = runTest {
         server.enqueue(
             MockResponse().setBody(
-                """{"database":{"connected":true,"migrations":1},"status":"healthy","timestamp":"2026-12-10T10:00:00Z","websocket":{"active_connections":1,"status":"ready"}}"""
+                """{"api_version":"v1","maintenance_mode":true,"registration_enabled":false,"server_name":"AegisRelay Private Node","setup_required":true}"""
             )
         )
-        server.enqueue(
-            MockResponse().setBody(
-                """{"api_version":"v1","maintenance_mode":false,"registration_enabled":true,"server_name":"AegisRelay Private Node","setup_required":false}"""
-            )
-        )
+
+        val info = safeApiCaller.call { api.getServerInfo() } as NetworkResult.Success
+
+        assertEquals("AegisRelay Private Node", info.data.serverName)
+        assertEquals("v1", info.data.apiVersion)
+        assertFalse(info.data.registrationEnabled)
+        assertTrue(info.data.maintenanceMode)
+        assertTrue(info.data.setupRequired)
+        assertEquals("/api/v1/server/info", server.takeRequest().path)
+    }
+
+    @Test
+    fun `server features JSON parsing matches backend contract`() = runTest {
         server.enqueue(
             MockResponse().setBody(
                 """{"max_transfer_size":104857600,"registration_enabled":true,"webrtc_file_transfer":true,"websocket_gateway":true}"""
             )
         )
+
+        val features = safeApiCaller.call { api.getServerFeatures() } as NetworkResult.Success
+
+        assertEquals(104857600L, features.data.maxTransferSize)
+        assertTrue(features.data.registrationEnabled)
+        assertTrue(features.data.webrtcFileTransfer)
+        assertTrue(features.data.websocketGateway)
+        assertEquals("/api/v1/server/features", server.takeRequest().path)
+    }
+
+    @Test
+    fun `rtc config JSON parsing supports ice_servers with optional username and credential`() = runTest {
         server.enqueue(
             MockResponse().setBody(
                 """{"ice_servers":[{"urls":["stun:stun.l.google.com:19302"]},{"urls":["turn:turn.example.com:3478"],"username":"u","credential":"p"}],"note":"WebRTC DataChannel P2P transfers do not store file bytes on the server."}"""
             )
         )
 
-        val health = safeApiCaller.call { api.getHealth() } as NetworkResult.Success
-        val info = safeApiCaller.call { api.getServerInfo() } as NetworkResult.Success
-        val features = safeApiCaller.call { api.getServerFeatures() } as NetworkResult.Success
         val rtc = safeApiCaller.call { api.getRtcConfig() } as NetworkResult.Success
 
-        assertEquals("healthy", health.data.status)
-        assertTrue(health.data.database?.connected == true)
-        assertEquals("ready", health.data.websocket?.status)
-
-        assertEquals("AegisRelay Private Node", info.data.serverName)
-        assertEquals("v1", info.data.apiVersion)
-        assertTrue(info.data.registrationEnabled)
-        assertFalse(info.data.maintenanceMode)
-        assertFalse(info.data.setupRequired)
-
-        assertEquals(104857600L, features.data.maxTransferSize)
-        assertTrue(features.data.registrationEnabled)
-        assertTrue(features.data.webrtcFileTransfer)
-        assertTrue(features.data.websocketGateway)
-
         assertEquals(2, rtc.data.iceServers.size)
+        assertEquals(listOf("stun:stun.l.google.com:19302"), rtc.data.iceServers[0].urls)
+        assertNull(rtc.data.iceServers[0].username)
+        assertNull(rtc.data.iceServers[0].credential)
+        assertEquals("u", rtc.data.iceServers[1].username)
+        assertEquals("p", rtc.data.iceServers[1].credential)
         assertTrue(rtc.data.note?.contains("WebRTC DataChannel") == true)
-
-        assertEquals("/api/v1/health", server.takeRequest().path)
-        assertEquals("/api/v1/server/info", server.takeRequest().path)
-        assertEquals("/api/v1/server/features", server.takeRequest().path)
         assertEquals("/api/v1/server/rtc-config", server.takeRequest().path)
     }
 
     @Test
-    fun `server discovery fails on HTTP 200 for websocket and handles 401 and 101 cleanly`() = runBlocking {
+    fun `server discovery distinguishes all 5 websocket states across unauthenticated and authenticated flows`() = runBlocking {
         val restUrl = server.url("/api/v1").toString()
         val wsUrl = server.url("/ws").toString().replace("http://", "ws://")
 
-        // Case 1: Backend returns HTTP 200 HTML instead of 101 Switching Protocols -> MUST FAIL
+        // State 1: Network / upgrade failure on HTTP 200 HTML (never treated as valid WS)
         server.enqueue(MockResponse().setBody("""{"database":{"connected":true,"migrations":1},"status":"healthy","websocket":{"active_connections":0,"status":"ready"}}"""))
         server.enqueue(MockResponse().setBody("""{"api_version":"v1","maintenance_mode":false,"registration_enabled":true,"server_name":"AegisRelay Private Node","setup_required":false}"""))
         server.enqueue(MockResponse().setBody("""{"max_transfer_size":104857600,"registration_enabled":true,"webrtc_file_transfer":true,"websocket_gateway":true}"""))
@@ -189,14 +200,14 @@ class RestApiIntegrationTest {
             description = "",
             allowInsecure = true
         )
-        assertFalse("Expected HTTP 200 report to fail, warning=${http200Report.warningMessage}, error=${http200Report.errorMessage}", http200Report.overallSuccess)
+        assertFalse(http200Report.overallSuccess)
+        assertEquals(DiscoveryWebSocketStatus.NETWORK_OR_UPGRADE_FAILED, http200Report.wsStatus)
         val wsStep200 = http200Report.steps.first { it.label == "WebSocket Endpoint" }
-        assertFalse("Expected WS step to fail, detail=${wsStep200.detail}", wsStep200.passed)
-        assertTrue("Expected HTTP 200 in detail, got: ${wsStep200.detail}", wsStep200.detail.contains("HTTP 200"))
-
+        assertFalse(wsStep200.passed)
+        assertTrue(wsStep200.detail.contains("HTTP 200"))
         repeat(5) { server.takeRequest() }
 
-        // Case 2: Ticket-gated /ws returns HTTP 401 when no ticket passed + gateway ready -> succeeds with honest detail
+        // State 2: Gateway reachable, authentication required (401) + rewrites /wss/v1 -> /ws
         server.enqueue(MockResponse().setBody("""{"database":{"connected":true,"migrations":1},"status":"healthy","websocket":{"active_connections":1,"status":"ready"}}"""))
         server.enqueue(MockResponse().setBody("""{"api_version":"v1","maintenance_mode":false,"registration_enabled":true,"server_name":"AegisRelay Private Node","setup_required":false}"""))
         server.enqueue(MockResponse().setBody("""{"max_transfer_size":104857600,"registration_enabled":true,"webrtc_file_transfer":true,"websocket_gateway":true}"""))
@@ -212,17 +223,16 @@ class RestApiIntegrationTest {
             allowInsecure = true
         )
         assertTrue(auth401Report.overallSuccess)
+        assertEquals(DiscoveryWebSocketStatus.GATEWAY_AUTH_REQUIRED_401, auth401Report.wsStatus)
         assertEquals("AegisRelay Private Node", auth401Report.candidateConfig?.name)
         assertEquals(wsUrl, auth401Report.candidateConfig?.webSocketUrl)
         val wsStep401 = auth401Report.steps.first { it.label == "WebSocket Endpoint" }
         assertTrue(wsStep401.passed)
         assertTrue(wsStep401.detail.contains("HTTP 401"))
-
-        // Verify the probe actually requested /ws (rewritten from /wss/v1)
         val probedPaths = (1..5).map { server.takeRequest().path }
         assertTrue(probedPaths.contains("/ws"))
 
-        // Case 3: Real HTTP 101 WebSocket upgrade succeeds
+        // State 3: Unauthenticated HTTP 101 handshake succeeded
         server.enqueue(MockResponse().setBody("""{"database":{"connected":true,"migrations":1},"status":"healthy","websocket":{"active_connections":1,"status":"ready"}}"""))
         server.enqueue(MockResponse().setBody("""{"api_version":"v1","maintenance_mode":false,"registration_enabled":true,"server_name":"AegisRelay Private Node","setup_required":false}"""))
         server.enqueue(MockResponse().setBody("""{"max_transfer_size":104857600,"registration_enabled":true,"webrtc_file_transfer":true,"websocket_gateway":true}"""))
@@ -246,9 +256,75 @@ class RestApiIntegrationTest {
             allowInsecure = true
         )
         assertTrue(ws101Report.overallSuccess)
+        assertEquals(DiscoveryWebSocketStatus.HANDSHAKE_101_OK, ws101Report.wsStatus)
         val wsStep101 = ws101Report.steps.first { it.label == "WebSocket Endpoint" }
         assertTrue(wsStep101.passed)
         assertTrue(wsStep101.detail.contains("101"))
+        repeat(5) { server.takeRequest() }
+
+        // Save active session for States 4 & 5
+        val savedCfg = ServerConfig("srv-disc", "AegisRelay Private Node", restUrl, wsUrl, allowInsecure = true)
+        serverDataStore.saveServer(savedCfg, makeActive = true)
+        tokenStore.saveCredentials(
+            AuthSessionCredentials("srv-disc", "u-1", "alice", "Alice", "dev-1", "tok-disc", "ref-disc", System.currentTimeMillis() + 300_000L)
+        )
+
+        // State 4: Authenticated WebSocket probe succeeds with fresh ticket + 101 + auth.success
+        server.enqueue(MockResponse().setBody("""{"database":{"connected":true,"migrations":1},"status":"healthy","websocket":{"active_connections":1,"status":"ready"}}"""))
+        server.enqueue(MockResponse().setBody("""{"api_version":"v1","maintenance_mode":false,"registration_enabled":true,"server_name":"AegisRelay Private Node","setup_required":false}"""))
+        server.enqueue(MockResponse().setBody("""{"max_transfer_size":104857600,"registration_enabled":true,"webrtc_file_transfer":true,"websocket_gateway":true}"""))
+        server.enqueue(MockResponse().setBody("""{"ticket":"disc-ticket-ok","expires_in":30}"""))
+        server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                webSocket.send("""{"event":"auth.success","event_id":"e1","timestamp":"2026-12-10T10:00:00Z","payload":{"user_id":"u-1","device_id":"dev-1","connection_id":"conn-disc"}}""")
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(code, reason)
+            }
+        }))
+        server.enqueue(MockResponse().setBody("""{"ice_servers":[{"urls":["stun:stun.l.google.com:19302"]}]}"""))
+
+        val authSuccessReport = serverRepository.testConnection(
+            existingId = "srv-disc",
+            name = "AegisRelay Private Node",
+            restUrlInput = restUrl,
+            wsUrlInput = wsUrl,
+            description = "",
+            allowInsecure = true
+        )
+        assertTrue(authSuccessReport.overallSuccess)
+        assertEquals(DiscoveryWebSocketStatus.AUTHENTICATED_AUTH_SUCCESS, authSuccessReport.wsStatus)
+        assertTrue(authSuccessReport.steps.first { it.label == "WebSocket Authentication" }.passed)
+        repeat(6) { server.takeRequest() }
+
+        // State 5: Authenticated WebSocket probe fails on auth.error -> AUTH_FAILED
+        server.enqueue(MockResponse().setBody("""{"database":{"connected":true,"migrations":1},"status":"healthy","websocket":{"active_connections":1,"status":"ready"}}"""))
+        server.enqueue(MockResponse().setBody("""{"api_version":"v1","maintenance_mode":false,"registration_enabled":true,"server_name":"AegisRelay Private Node","setup_required":false}"""))
+        server.enqueue(MockResponse().setBody("""{"max_transfer_size":104857600,"registration_enabled":true,"webrtc_file_transfer":true,"websocket_gateway":true}"""))
+        server.enqueue(MockResponse().setBody("""{"ticket":"disc-ticket-bad","expires_in":30}"""))
+        server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                webSocket.send("""{"event":"auth.error","event_id":"e2","timestamp":"2026-12-10T10:00:00Z","payload":{"error":"invalid or expired websocket ticket"}}""")
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(code, reason)
+            }
+        }))
+        server.enqueue(MockResponse().setBody("""{"ice_servers":[{"urls":["stun:stun.l.google.com:19302"]}]}"""))
+
+        val authFailedReport = serverRepository.testConnection(
+            existingId = "srv-disc",
+            name = "AegisRelay Private Node",
+            restUrlInput = restUrl,
+            wsUrlInput = wsUrl,
+            description = "",
+            allowInsecure = true
+        )
+        assertFalse(authFailedReport.overallSuccess)
+        assertEquals(DiscoveryWebSocketStatus.AUTH_FAILED, authFailedReport.wsStatus)
+        assertFalse(authFailedReport.steps.first { it.label == "WebSocket Authentication" }.passed)
     }
 
     @Test

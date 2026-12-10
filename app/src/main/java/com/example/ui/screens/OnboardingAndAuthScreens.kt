@@ -65,6 +65,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.BuildConfig
 import com.example.core.config.ServerConfig
 import com.example.core.config.UrlValidationResult
+import com.example.data.repository.DiscoveryWebSocketStatus
 import com.example.ui.components.CipherLinkEmblem
 import com.example.ui.theme.CipherMonoFamily
 import com.example.ui.theme.LocalSemanticColors
@@ -490,6 +491,59 @@ fun ServerConnectionTestScreen(
                             color = MaterialTheme.colorScheme.onErrorContainer,
                             modifier = Modifier.padding(12.dp)
                         )
+                    }
+                }
+
+                r.wsStatus?.let { status ->
+                    val (bgColor, iconColor, iconVector) = when (status) {
+                        DiscoveryWebSocketStatus.AUTHENTICATED_AUTH_SUCCESS,
+                        DiscoveryWebSocketStatus.HANDSHAKE_101_OK -> Triple(
+                            MaterialTheme.colorScheme.primaryContainer,
+                            semantics.online,
+                            Icons.Filled.CheckCircle
+                        )
+                        DiscoveryWebSocketStatus.GATEWAY_AUTH_REQUIRED_401 -> Triple(
+                            MaterialTheme.colorScheme.secondaryContainer,
+                            semantics.connecting,
+                            Icons.Filled.Lock
+                        )
+                        DiscoveryWebSocketStatus.AUTH_FAILED,
+                        DiscoveryWebSocketStatus.NETWORK_OR_UPGRADE_FAILED -> Triple(
+                            MaterialTheme.colorScheme.errorContainer,
+                            MaterialTheme.colorScheme.error,
+                            Icons.Filled.Error
+                        )
+                    }
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = bgColor),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("discovery_ws_status_card")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = iconVector,
+                                contentDescription = status.title,
+                                tint = iconColor
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = status.title,
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                                Text(
+                                    text = status.description,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
                     }
                 }
 

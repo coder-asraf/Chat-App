@@ -591,6 +591,103 @@ class WebSocketIntegrationTest {
     }
 
     @Test
+    fun `reconnection fetches a fresh single-use ticket for every new connection`() = runBlocking {
+        val wsUrl = server.url("/ws").toString().replace("http://", "ws://")
+        val restUrl = server.url("/api/v1/").toString()
+        serverDataStore.saveServer(ServerConfig("srv-re", "ReconnectNode", restUrl, wsUrl, allowInsecure = true), true)
+        tokenStore.saveCredentials(
+            AuthSessionCredentials("srv-re", "u-1", "alice", "Alice", "dev-1", "tok-re", "ref-re", System.currentTimeMillis() + 300_000L)
+        )
+
+        lateinit var firstSocket: WebSocket
+        lateinit var secondSocket: WebSocket
+
+        // Connection 1: ticket-fresh-1 -> /ws?ticket=ticket-fresh-1 -> auth.success -> unexpected close
+        server.enqueue(MockResponse().setBody("""{"ticket":"ticket-fresh-1","expires_in":30}"""))
+        server.enqueue(
+            MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    firstSocket = webSocket
+                }
+
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(code, reason)
+                }
+            })
+        )
+
+        // Connection 2 (triggered automatically on drop): ticket-fresh-2 -> /ws?ticket=ticket-fresh-2 -> auth.success
+        server.enqueue(MockResponse().setBody("""{"ticket":"ticket-fresh-2","expires_in":30}"""))
+        server.enqueue(
+            MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    secondSocket = webSocket
+                }
+
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(code, reason)
+                }
+            })
+        )
+
+        wsManager.connect(forceReconnect = true)
+
+        var waited = 0
+        while (wsManager.connectionState.value != ConnectionState.AUTHENTICATING && waited < 40) {
+            delay(50)
+            waited++
+        }
+        assertEquals(ConnectionState.AUTHENTICATING, wsManager.connectionState.value)
+
+        val ticketReq1 = server.takeRequest()
+        assertEquals("POST", ticketReq1.method)
+        assertEquals("/api/v1/auth/ws-ticket", ticketReq1.path)
+
+        val wsReq1 = server.takeRequest()
+        assertEquals("/ws?ticket=ticket-fresh-1", wsReq1.path)
+
+        firstSocket.send(
+            """{"event":"auth.success","event_id":"ev-re-1","timestamp":"2026-12-10T10:00:00Z","payload":{"user_id":"u-1","device_id":"dev-1","connection_id":"conn-1"}}"""
+        )
+
+        waited = 0
+        while (wsManager.connectionState.value != ConnectionState.AUTHENTICATED && waited < 30) {
+            delay(50)
+            waited++
+        }
+        assertEquals(ConnectionState.AUTHENTICATED, wsManager.connectionState.value)
+
+        // Simulate unexpected server drop -> triggers backoff reconnect + fresh ticket fetch
+        firstSocket.close(1012, "Server restart")
+
+        waited = 0
+        while (wsManager.connectionState.value != ConnectionState.AUTHENTICATING && waited < 140) {
+            delay(50)
+            waited++
+        }
+        assertEquals(ConnectionState.AUTHENTICATING, wsManager.connectionState.value)
+
+        val ticketReq2 = server.takeRequest()
+        assertEquals("POST", ticketReq2.method)
+        assertEquals("/api/v1/auth/ws-ticket", ticketReq2.path)
+
+        val wsReq2 = server.takeRequest()
+        assertEquals("/ws?ticket=ticket-fresh-2", wsReq2.path)
+        assertFalse(wsReq2.path!!.contains("ticket-fresh-1"))
+
+        secondSocket.send(
+            """{"event":"auth.success","event_id":"ev-re-2","timestamp":"2026-12-10T10:00:05Z","payload":{"user_id":"u-1","device_id":"dev-1","connection_id":"conn-2"}}"""
+        )
+
+        waited = 0
+        while (wsManager.connectionState.value != ConnectionState.AUTHENTICATED && waited < 30) {
+            delay(50)
+            waited++
+        }
+        assertEquals(ConnectionState.AUTHENTICATED, wsManager.connectionState.value)
+    }
+
+    @Test
     fun `exponential backoff delay stays bounded with jitter`() {
         val d1 = WebSocketManager.computeBackoffDelayMs(1)
         val d5 = WebSocketManager.computeBackoffDelayMs(5)

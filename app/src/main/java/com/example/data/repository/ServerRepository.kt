@@ -7,10 +7,12 @@ import com.example.core.config.ServerFeatures
 import com.example.core.config.ServerUrlValidator
 import com.example.core.config.ThemeMode
 import com.example.core.config.UrlValidationResult
+import com.example.core.security.SecureTokenStore
 import com.example.data.remote.CipherLinkApiService
 import com.example.data.remote.DynamicBaseUrlProvider
 import com.example.data.remote.NetworkResult
 import com.example.data.remote.SafeApiCaller
+import com.example.data.websocket.AuthenticatedWebSocketProbeResult
 import com.example.data.websocket.WebSocketManager
 import com.example.data.websocket.WebSocketProbeResult
 import com.squareup.moshi.Moshi
@@ -24,6 +26,38 @@ import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.inject.Singleton
 
+enum class DiscoveryWebSocketStatus(
+    val title: String,
+    val description: String,
+    val isHealthy: Boolean
+) {
+    GATEWAY_AUTH_REQUIRED_401(
+        title = "Gateway Reachable — Authentication Required (401)",
+        description = "WebSocket endpoint /ws responded HTTP 401/403 (ticket required). Gateway is ready; 101 handshake and auth.success run after sign-in.",
+        isHealthy = true
+    ),
+    HANDSHAKE_101_OK(
+        title = "WebSocket Handshake Succeeded (101)",
+        description = "Server upgraded /ws with HTTP 101 Switching Protocols.",
+        isHealthy = true
+    ),
+    AUTHENTICATED_AUTH_SUCCESS(
+        title = "WebSocket Authenticated (auth.success)",
+        description = "Fresh ticket retrieved, HTTP 101 upgrade succeeded, and backend confirmed auth.success.",
+        isHealthy = true
+    ),
+    AUTH_FAILED(
+        title = "WebSocket Authentication Failed",
+        description = "Ticket request or WebSocket ticket authentication was rejected by the server.",
+        isHealthy = false
+    ),
+    NETWORK_OR_UPGRADE_FAILED(
+        title = "Network or Upgrade Failure",
+        description = "WebSocket handshake did not return HTTP 101 (unexpected HTTP response, timeout, or network failure).",
+        isHealthy = false
+    )
+}
+
 data class CheckStepStatus(
     val label: String,
     val passed: Boolean,
@@ -35,7 +69,8 @@ data class ServerConnectionTestReport(
     val candidateConfig: ServerConfig?,
     val warningMessage: String? = null,
     val errorMessage: String? = null,
-    val steps: List<CheckStepStatus> = emptyList()
+    val steps: List<CheckStepStatus> = emptyList(),
+    val wsStatus: DiscoveryWebSocketStatus? = null
 )
 
 @Singleton
@@ -44,6 +79,7 @@ class ServerRepository @Inject constructor(
     private val baseUrlProvider: DynamicBaseUrlProvider,
     private val safeApiCaller: SafeApiCaller,
     private val webSocketManager: WebSocketManager,
+    private val tokenStore: SecureTokenStore,
     private val moshi: Moshi
 ) {
     val savedServers: Flow<List<ServerConfig>> = dataStore.savedServers
@@ -82,7 +118,8 @@ class ServerRepository @Inject constructor(
                 overallSuccess = false,
                 candidateConfig = null,
                 errorMessage = urlValidation.reason,
-                steps = steps
+                steps = steps,
+                wsStatus = DiscoveryWebSocketStatus.NETWORK_OR_UPGRADE_FAILED
             )
         }
         val validUrls = urlValidation as UrlValidationResult.Valid
@@ -117,7 +154,8 @@ class ServerRepository @Inject constructor(
                 candidateConfig = null,
                 warningMessage = validUrls.warningMessage,
                 errorMessage = healthRes.error.userMessage,
-                steps = steps
+                steps = steps,
+                wsStatus = DiscoveryWebSocketStatus.NETWORK_OR_UPGRADE_FAILED
             )
         }
         val health = (healthRes as NetworkResult.Success).data
@@ -191,50 +229,195 @@ class ServerRepository @Inject constructor(
             }
         }
 
-        // 5. Verify WebSocket endpoint honestly:
-        //    - 101 Switching Protocols => real handshake succeeded
-        //    - 200 OK => MUST FAIL (HTML/HTTP response is never a WebSocket handshake)
-        //    - 401/403 => ticket auth required pre-login (allowed only if gateway enabled & path != /api/v1/...)
-        val wsProbe = webSocketManager.testWebSocketAvailability(validUrls.normalizedWebSocketUrl)
+        // 5. Verify WebSocket endpoint honestly across all 5 discovery states:
+        //    - If an authenticated session matches this server -> fetch fresh single-use ticket
+        //      and verify 101 handshake + "auth.success" vs auth rejection vs network/upgrade failure.
+        //    - Otherwise (unauthenticated onboarding) -> probe /ws directly and distinguish:
+        //      401/403 (gateway reachable, auth required), 101 (handshake OK), or 200/404/5xx/IO (failed).
+        val activeServerSnapshot = dataStore.activeServer.first()
+        val matchingCreds = tokenStore.getCredentials()?.takeIf { creds ->
+            creds.accessToken.isNotBlank() && (
+                (existingId != null && creds.serverId == existingId) ||
+                    (activeServerSnapshot != null &&
+                        activeServerSnapshot.id == creds.serverId &&
+                        activeServerSnapshot.restBaseUrl == validUrls.normalizedRestBaseUrl)
+                )
+        }
+
+        val wsStatus: DiscoveryWebSocketStatus
         val wsOk: Boolean
         val wsHandshakeConfirmed: Boolean
         val wsErrorMsg: String?
-        when (wsProbe) {
-            is WebSocketProbeResult.HandshakeSucceeded -> {
-                wsOk = true
-                wsHandshakeConfirmed = true
-                wsErrorMsg = null
-                steps += CheckStepStatus(
-                    "WebSocket Endpoint",
-                    true,
-                    "101 Switching Protocols handshake OK (${wsProbe.latencyMs}ms)"
-                )
-            }
-            is WebSocketProbeResult.AuthRequired -> {
-                val gatewayReady = features.websocketGateway &&
-                    (health.websocket?.status?.equals("ready", ignoreCase = true) != false)
-                wsOk = gatewayReady
-                wsHandshakeConfirmed = false
-                wsErrorMsg = if (gatewayReady) null else "WebSocket gateway is not ready on server."
-                steps += CheckStepStatus(
-                    "WebSocket Endpoint",
-                    gatewayReady,
-                    if (gatewayReady) {
-                        "HTTP ${wsProbe.httpCode} (ticket required) — gateway ready; 101 handshake completes after login"
+
+        if (matchingCreds != null) {
+            val authProbeClient = probeClient.newBuilder()
+                .addInterceptor { chain ->
+                    chain.proceed(
+                        chain.request().newBuilder()
+                            .header("Authorization", "Bearer ${matchingCreds.accessToken}")
+                            .build()
+                    )
+                }
+                .build()
+            val authProbeApi = Retrofit.Builder()
+                .baseUrl(validUrls.normalizedRestBaseUrl)
+                .client(authProbeClient)
+                .addConverterFactory(MoshiConverterFactory.create(moshi))
+                .build()
+                .create(CipherLinkApiService::class.java)
+
+            when (val ticketRes = safeApiCaller.call { authProbeApi.requestWsTicket() }) {
+                is NetworkResult.Failure -> {
+                    val isAuthReject = ticketRes.error.httpStatus == 401 ||
+                        ticketRes.error.httpStatus == 403 ||
+                        ticketRes.error.isAuthTerminal
+                    wsStatus = if (isAuthReject) {
+                        DiscoveryWebSocketStatus.AUTH_FAILED
                     } else {
-                        wsProbe.detail
+                        DiscoveryWebSocketStatus.NETWORK_OR_UPGRADE_FAILED
                     }
-                )
+                    wsOk = false
+                    wsHandshakeConfirmed = false
+                    wsErrorMsg = ticketRes.error.userMessage
+                    steps += CheckStepStatus(
+                        "WebSocket Endpoint",
+                        false,
+                        if (isAuthReject) {
+                            "Ticket endpoint rejected session (HTTP ${ticketRes.error.httpStatus ?: "?"}): ${ticketRes.error.userMessage}"
+                        } else {
+                            "Ticket request failed: ${ticketRes.error.userMessage}"
+                        }
+                    )
+                    if (isAuthReject) {
+                        steps += CheckStepStatus("WebSocket Authentication", false, ticketRes.error.userMessage)
+                    }
+                }
+
+                is NetworkResult.Success -> {
+                    val ticket = ticketRes.data.ticket
+                    if (ticket.isBlank()) {
+                        wsStatus = DiscoveryWebSocketStatus.AUTH_FAILED
+                        wsOk = false
+                        wsHandshakeConfirmed = false
+                        wsErrorMsg = "Server returned an empty WebSocket ticket."
+                        steps += CheckStepStatus("WebSocket Endpoint", false, wsErrorMsg)
+                        steps += CheckStepStatus("WebSocket Authentication", false, wsErrorMsg)
+                    } else {
+                        when (
+                            val authProbe = webSocketManager.probeAuthenticatedWebSocket(
+                                wsUrl = validUrls.normalizedWebSocketUrl,
+                                ticket = ticket
+                            )
+                        ) {
+                            is AuthenticatedWebSocketProbeResult.Authenticated -> {
+                                wsStatus = DiscoveryWebSocketStatus.AUTHENTICATED_AUTH_SUCCESS
+                                wsOk = true
+                                wsHandshakeConfirmed = true
+                                wsErrorMsg = null
+                                steps += CheckStepStatus(
+                                    "WebSocket Endpoint",
+                                    true,
+                                    "101 Switching Protocols handshake OK (${authProbe.latencyMs}ms)"
+                                )
+                                steps += CheckStepStatus(
+                                    "WebSocket Authentication",
+                                    true,
+                                    "auth.success confirmed (conn=${authProbe.payload.connectionId.ifBlank { "verified" }})"
+                                )
+                            }
+
+                            is AuthenticatedWebSocketProbeResult.AuthFailed -> {
+                                wsStatus = DiscoveryWebSocketStatus.AUTH_FAILED
+                                wsOk = false
+                                wsHandshakeConfirmed = authProbe.httpCode == null
+                                wsErrorMsg = authProbe.reason
+                                if (authProbe.httpCode == null) {
+                                    steps += CheckStepStatus(
+                                        "WebSocket Endpoint",
+                                        true,
+                                        "101 Switching Protocols handshake OK"
+                                    )
+                                } else {
+                                    steps += CheckStepStatus(
+                                        "WebSocket Endpoint",
+                                        false,
+                                        authProbe.reason
+                                    )
+                                }
+                                steps += CheckStepStatus(
+                                    "WebSocket Authentication",
+                                    false,
+                                    authProbe.reason
+                                )
+                            }
+
+                            is AuthenticatedWebSocketProbeResult.UpgradeOrNetworkFailed -> {
+                                wsStatus = DiscoveryWebSocketStatus.NETWORK_OR_UPGRADE_FAILED
+                                wsOk = false
+                                wsHandshakeConfirmed = false
+                                wsErrorMsg = authProbe.reason
+                                steps += CheckStepStatus(
+                                    "WebSocket Endpoint",
+                                    false,
+                                    authProbe.reason
+                                )
+                            }
+                        }
+                    }
+                }
             }
-            is WebSocketProbeResult.Failed -> {
-                wsOk = false
-                wsHandshakeConfirmed = false
-                wsErrorMsg = wsProbe.reason
-                steps += CheckStepStatus(
-                    "WebSocket Endpoint",
-                    false,
-                    wsProbe.reason
-                )
+        } else {
+            when (val wsProbe = webSocketManager.testWebSocketAvailability(validUrls.normalizedWebSocketUrl)) {
+                is WebSocketProbeResult.HandshakeSucceeded -> {
+                    wsStatus = DiscoveryWebSocketStatus.HANDSHAKE_101_OK
+                    wsOk = true
+                    wsHandshakeConfirmed = true
+                    wsErrorMsg = null
+                    steps += CheckStepStatus(
+                        "WebSocket Endpoint",
+                        true,
+                        "101 Switching Protocols handshake OK (${wsProbe.latencyMs}ms)"
+                    )
+                }
+                is WebSocketProbeResult.AuthRequired -> {
+                    val gatewayReady = features.websocketGateway &&
+                        (health.websocket?.status?.equals("ready", ignoreCase = true) != false)
+                    wsOk = gatewayReady
+                    wsHandshakeConfirmed = false
+                    if (gatewayReady) {
+                        wsStatus = DiscoveryWebSocketStatus.GATEWAY_AUTH_REQUIRED_401
+                        wsErrorMsg = null
+                        steps += CheckStepStatus(
+                            "WebSocket Endpoint",
+                            true,
+                            "HTTP ${wsProbe.httpCode} (authentication required) — gateway ready; 101 handshake completes after login"
+                        )
+                        steps += CheckStepStatus(
+                            "WebSocket Authentication",
+                            true,
+                            "Pending sign-in: fresh ticket & auth.success will verify after login"
+                        )
+                    } else {
+                        wsStatus = DiscoveryWebSocketStatus.NETWORK_OR_UPGRADE_FAILED
+                        wsErrorMsg = "WebSocket gateway is not ready on server."
+                        steps += CheckStepStatus(
+                            "WebSocket Endpoint",
+                            false,
+                            wsProbe.detail
+                        )
+                    }
+                }
+                is WebSocketProbeResult.Failed -> {
+                    wsStatus = DiscoveryWebSocketStatus.NETWORK_OR_UPGRADE_FAILED
+                    wsOk = false
+                    wsHandshakeConfirmed = false
+                    wsErrorMsg = wsProbe.reason
+                    steps += CheckStepStatus(
+                        "WebSocket Endpoint",
+                        false,
+                        wsProbe.reason
+                    )
+                }
             }
         }
 
@@ -298,7 +481,8 @@ class ServerRepository @Inject constructor(
             candidateConfig = candidate,
             warningMessage = validUrls.warningMessage,
             errorMessage = combinedError,
-            steps = steps
+            steps = steps,
+            wsStatus = wsStatus
         )
     }
 

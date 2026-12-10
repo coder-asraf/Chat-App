@@ -46,6 +46,24 @@ sealed class WebSocketProbeResult {
     data class Failed(val reason: String, val httpCode: Int? = null) : WebSocketProbeResult()
 }
 
+sealed class AuthenticatedWebSocketProbeResult {
+    data class Authenticated(
+        val latencyMs: Long,
+        val payload: WsAuthSuccessPayload
+    ) : AuthenticatedWebSocketProbeResult()
+
+    data class AuthFailed(
+        val reason: String,
+        val httpCode: Int? = null,
+        val errorCode: String? = null
+    ) : AuthenticatedWebSocketProbeResult()
+
+    data class UpgradeOrNetworkFailed(
+        val reason: String,
+        val httpCode: Int? = null
+    ) : AuthenticatedWebSocketProbeResult()
+}
+
 @Singleton
 class WebSocketManager @Inject constructor(
     @ApplicationContext private val context: Context,
@@ -271,6 +289,143 @@ class WebSocketManager @Inject constructor(
                 cont.invokeOnCancellation { ws.cancel() }
             }
         } ?: WebSocketProbeResult.Failed("WebSocket probe timed out after ${timeoutMs}ms")
+    }
+
+    /**
+     * Probes the authenticated /ws?ticket=... flow end-to-end:
+     * requires HTTP 101 Switching Protocols followed by an "auth.success" envelope,
+     * and distinguishes auth rejections ("auth.error" / 401 / 403) from upgrade/network failures.
+     */
+    suspend fun probeAuthenticatedWebSocket(
+        wsUrl: String,
+        ticket: String,
+        timeoutMs: Long = 5_000L
+    ): AuthenticatedWebSocketProbeResult {
+        val startedAt = System.currentTimeMillis()
+        val authenticatedUrl = authenticator.buildAuthenticatedWsUrl(wsUrl, ticket)
+        val completed = AtomicBoolean(false)
+        val handshake101Confirmed = AtomicBoolean(false)
+
+        return withTimeoutOrNull(timeoutMs) {
+            suspendCancellableCoroutine { cont ->
+                val req = Request.Builder().url(authenticatedUrl).build()
+                val ws = probeOkHttpClient.newWebSocket(
+                    req,
+                    object : WebSocketListener() {
+                        override fun onOpen(webSocket: WebSocket, response: Response) {
+                            if (response.code == 101) {
+                                handshake101Confirmed.set(true)
+                            } else if (completed.compareAndSet(false, true)) {
+                                webSocket.close(1000, "Unexpected status")
+                                cont.resume(
+                                    AuthenticatedWebSocketProbeResult.UpgradeOrNetworkFailed(
+                                        reason = "Expected HTTP 101 WebSocket upgrade, got HTTP ${response.code}",
+                                        httpCode = response.code
+                                    )
+                                )
+                            }
+                        }
+
+                        override fun onMessage(webSocket: WebSocket, text: String) {
+                            val parsed = serializer.deserialize(text)
+                            if (parsed.isFailure) return
+                            when (val typed = parsed.getOrNull()) {
+                                is WsIncomingEvent.AuthSuccess -> {
+                                    if (completed.compareAndSet(false, true)) {
+                                        val latency = System.currentTimeMillis() - startedAt
+                                        webSocket.close(1000, "Authenticated discovery probe")
+                                        cont.resume(
+                                            AuthenticatedWebSocketProbeResult.Authenticated(
+                                                latencyMs = latency,
+                                                payload = typed.payload
+                                            )
+                                        )
+                                    }
+                                }
+                                is WsIncomingEvent.AuthError -> {
+                                    if (completed.compareAndSet(false, true)) {
+                                        webSocket.close(1000, "Auth probe rejected")
+                                        cont.resume(
+                                            AuthenticatedWebSocketProbeResult.AuthFailed(
+                                                reason = typed.payload.resolvedMessage,
+                                                errorCode = typed.payload.code
+                                            )
+                                        )
+                                    }
+                                }
+                                else -> Unit
+                            }
+                        }
+
+                        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                            webSocket.close(code, reason)
+                        }
+
+                        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                            if (completed.compareAndSet(false, true)) {
+                                val normalizedReason = reason.ifBlank { "code $code" }
+                                val looksLikeAuthClose = code == 1008 || code == 4001 || code == 4003 ||
+                                    normalizedReason.contains("auth", ignoreCase = true) ||
+                                    normalizedReason.contains("ticket", ignoreCase = true)
+                                val result = if (handshake101Confirmed.get() && looksLikeAuthClose) {
+                                    AuthenticatedWebSocketProbeResult.AuthFailed(
+                                        reason = "WebSocket authentication rejected ($normalizedReason)"
+                                    )
+                                } else {
+                                    AuthenticatedWebSocketProbeResult.UpgradeOrNetworkFailed(
+                                        reason = "WebSocket closed before auth.success ($normalizedReason)"
+                                    )
+                                }
+                                cont.resume(result)
+                            }
+                        }
+
+                        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                            if (completed.compareAndSet(false, true)) {
+                                val code = response?.code
+                                val result = when (code) {
+                                    401 -> AuthenticatedWebSocketProbeResult.AuthFailed(
+                                        reason = "WebSocket handshake unauthorized (HTTP 401)",
+                                        httpCode = 401
+                                    )
+                                    403 -> AuthenticatedWebSocketProbeResult.AuthFailed(
+                                        reason = "WebSocket handshake forbidden (HTTP 403)",
+                                        httpCode = 403
+                                    )
+                                    200 -> AuthenticatedWebSocketProbeResult.UpgradeOrNetworkFailed(
+                                        reason = "Endpoint returned HTTP 200 (${response.header("Content-Type") ?: "HTTP"}), not a WebSocket 101 handshake.",
+                                        httpCode = 200
+                                    )
+                                    404 -> AuthenticatedWebSocketProbeResult.UpgradeOrNetworkFailed(
+                                        reason = "WebSocket endpoint not found (HTTP 404). Confirm path is /ws.",
+                                        httpCode = 404
+                                    )
+                                    in 500..599 -> AuthenticatedWebSocketProbeResult.UpgradeOrNetworkFailed(
+                                        reason = "WebSocket gateway server error (HTTP $code).",
+                                        httpCode = code
+                                    )
+                                    else -> AuthenticatedWebSocketProbeResult.UpgradeOrNetworkFailed(
+                                        reason = t.message?.take(140) ?: "WebSocket probe failed",
+                                        httpCode = code
+                                    )
+                                }
+                                cont.resume(result)
+                            }
+                        }
+                    }
+                )
+                cont.invokeOnCancellation {
+                    completed.set(true)
+                    ws.cancel()
+                }
+            }
+        } ?: AuthenticatedWebSocketProbeResult.UpgradeOrNetworkFailed(
+            reason = if (handshake101Confirmed.get()) {
+                "Timed out after ${timeoutMs}ms waiting for auth.success after 101 handshake."
+            } else {
+                "WebSocket probe timed out after ${timeoutMs}ms"
+            }
+        )
     }
 
     private suspend fun performConnectFlow() {
